@@ -665,7 +665,11 @@ def _entregar_haven(yp, yescapa_only, snapshot_at):
         try:
             new_env, _erros = HE.build_capture_envelope(yp, yescapa_only, snapshot_at)
         except Exception:
-            new_env = None               # isolado: nunca impede a drenagem
+            new_env, _erros = None, None  # isolado: nunca impede a drenagem
+        if new_env is None:
+            # Sem isto a entrega parava em silêncio (28/11/2026).
+            print("[haven] captura não enviada: " + HE.capture_diagnosis(yp, _erros),
+                  flush=True)
     HE.delivery_cycle(q, HS.send_envelope, new_env)
 
 

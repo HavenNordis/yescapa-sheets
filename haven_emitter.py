@@ -56,6 +56,40 @@ def build_capture_envelope(yp, yescapa_only, snapshot_at, event_id=None):
     return env, []
 
 
+def capture_diagnosis(yp, erros=None) -> str:
+    """Motivo, numa linha, de a captura não seguir para o Haven. Só contagens e
+    nomes de estados: nunca ids, nomes de clientes ou conteúdo de reservas.
+    Nunca levanta."""
+    try:
+        api_totals = dict(getattr(yp, "_api_counts", {}) or {})
+        partes = []
+        falhas = getattr(yp, "detail_failures", 0)
+        if falhas:
+            partes.append(f"detalhes falhados={int(falhas)}")
+        em_falta = [k for k in HS.BY_STATE_KEYS if k not in api_totals]
+        if em_falta:
+            partes.append("contagens em falta=" + ",".join(em_falta))
+        for k in HS.BY_STATE_KEYS:
+            if k in api_totals:
+                cap = _captured(yp, k)
+                if api_totals[k] != cap:
+                    partes.append(f"{k}: api={api_totals[k]} capturadas={cap}")
+        arq = getattr(yp, "archived_api_total", None)
+        soma = sum(api_totals.get(k, 0) or 0 for k in HS.ARCHIVED_KEYS)
+        if arq is None:
+            partes.append("total de arquivadas não recebido")
+        elif arq != soma:
+            partes.append(f"arquivadas: total={arq} soma dos subgrupos={soma}")
+        unicas = len(getattr(yp, "_intercepted", {}) or {})
+        partes.append(f"reservas únicas={unicas} soma das contagens="
+                      f"{sum(v for v in api_totals.values() if isinstance(v, int))}")
+        if erros and len(partes) == 1:
+            partes.append("validação: " + HQ._safe(erros[0], 100))
+        return " | ".join(partes)
+    except Exception as ex:
+        return f"diagnóstico indisponível ({type(ex).__name__})"
+
+
 def delivery_cycle(queue, send_fn, new_env=None, max_requests=None, time_budget_s=None):
     """(a) enfileira a captura nova SE válida; (c) drena pendentes (limitado).
     Independente das planilhas e da validade da captura. Nunca levanta."""
