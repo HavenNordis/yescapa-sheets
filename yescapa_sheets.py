@@ -210,7 +210,7 @@ class YescapaPlaywright:
             for b in results:
                 bid = b.get("id")
                 if bid:
-                    self._seen_by_key.setdefault(key, set()).add(bid)
+                    self._mark_seen(key, bid)
                 if bid and bid not in self._intercepted:
                     self._intercepted[bid] = b
 
@@ -228,6 +228,16 @@ class YescapaPlaywright:
                 # API ficou sem mais resultados antes de chegarmos ao count → parar.
                 print(f"  [{key}] p{page_num} vazia — interrompo paginação (esperava mais {api_total - captured})")
                 break
+
+    def _mark_seen(self, key, bid) -> None:
+        """Regista em que lista cada reserva foi vista (só para diagnóstico)."""
+        try:
+            seen = getattr(self, "_seen_by_key", None)
+            if seen is None:
+                seen = self._seen_by_key = {}
+            seen.setdefault(key, set()).add(bid)
+        except Exception:
+            pass
 
     def _on_api_request(self, request) -> None:
         """Captura os headers da SPA para reutilizar em fetches directos."""
@@ -269,7 +279,7 @@ class YescapaPlaywright:
             for b in results:
                 bid = b.get("id")
                 if bid and list_key:
-                    self._seen_by_key.setdefault(list_key, set()).add(bid)
+                    self._mark_seen(list_key, bid)
                 if bid and bid not in self._intercepted:
                     self._intercepted[bid] = b
         except Exception:
