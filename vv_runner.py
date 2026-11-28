@@ -376,6 +376,34 @@ class _HiddenFieldParser(HTMLParser):
                 self.fields[d["name"]] = d.get("value", "")
 
 
+class VVLoginError(RuntimeError):
+    """A Via Verde recusou a entrada ou a sessão não ficou autenticada."""
+
+
+def _login_refused(resp):
+    """Lê a resposta do login. Devolve o motivo da recusa ou None se não recusou.
+
+    Só olha para Status e StatusDescription; nunca regista o corpo nem credenciais.
+    Resposta que não seja JSON ou não traga estado não conta como recusa: a sessão
+    é confirmada a seguir, ao abrir a página dos movimentos.
+    """
+    try:
+        result = resp.json()
+    except ValueError:
+        log("  ⚠ Login Via Verde: resposta sem JSON; sessão por confirmar")
+        return None
+    if not isinstance(result, dict):
+        return None
+    status = result.get("Status")
+    desc = re.sub(r"[^A-Za-z0-9 _-]", "", str(result.get("StatusDescription", "")))[:40]
+    log(f"  Login Via Verde: Status={status if isinstance(status, int) else '?'} ({desc or 'sem descrição'})")
+    # Só "Failure" é recusa certa (formato confirmado no portal). Outros estados
+    # ficam registados e a sessão é confirmada ao abrir a página dos movimentos.
+    if desc.lower() == "failure":
+        return f"Login recusado pela Via Verde (Status={status}, {desc})"
+    return None
+
+
 def _login(page):
     """Faz login via AJAX API do Via Verde e transfere cookies para Playwright."""
     api_url = (
@@ -411,12 +439,12 @@ def _login(page):
     if resp.status_code != 200:
         raise RuntimeError(f"Login API falhou com status {resp.status_code}")
 
-    try:
-        result = resp.json()
-        if not result.get("success") and not result.get("redirectUrl"):
-            raise RuntimeError(f"Login recusado: {result}")
-    except Exception:
-        pass  # Alguns respostas não são JSON
+    # O portal responde {"Status": <n>, "StatusDescription": "...", "Url": "..."}.
+    # Regista-se só o estado (nunca credenciais nem o corpo) e uma recusa passa a
+    # ser erro: antes era engolida e o varrimento seguia com "0 passagens".
+    refused = _login_refused(resp)
+    if refused:
+        raise VVLoginError(refused)
 
     # Transferir cookies para o contexto Playwright
     playwright_cookies = []
@@ -455,6 +483,8 @@ def scrape_movements(page, plate, date_from, date_to):
         _login(page)
         page.goto(VV_URL, wait_until="networkidle")
         time.sleep(2)
+        if not _is_logged_in(page):
+            raise VVLoginError("Sessão Via Verde não autenticada depois do login")
 
     # Activar aba "Movimentos"
     try:
@@ -823,6 +853,12 @@ def main():
             log(f"  → {plate} | {date_from.strftime('%d/%m/%Y')}–{date_to.strftime('%d/%m/%Y')}")
             try:
                 passages = scrape_movements(page, plate, date_from, date_to)
+            except VVLoginError as e:
+                # Uma só tentativa por corrida: repetir por matrícula multiplicava
+                # as entradas falhadas e arrisca o bloqueio temporário da conta.
+                log(f"✗ Login falhou: {e}")
+                browser.close()
+                return "error: login failed"
             except Exception as e:
                 log(f"  ✗ Erro ao fazer scraping de {plate}: {e}")
                 continue
