@@ -74,6 +74,7 @@ class YescapaPlaywright:
         # Sinais só para a entrega independente ao Haven (não afetam a folha):
         self.archived_api_total = None          # count de meta_state=archived sem state
         self.detail_failures = 0                # detalhes que falharam nesta captura
+        self._seen_by_key: dict[str, set] = {}  # ids vistos em cada lista (diagnóstico)
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=HEADLESS, slow_mo=50)
@@ -208,6 +209,8 @@ class YescapaPlaywright:
             results = api_data if isinstance(api_data, list) else api_data.get("results", [])
             for b in results:
                 bid = b.get("id")
+                if bid:
+                    self._seen_by_key.setdefault(key, set()).add(bid)
                 if bid and bid not in self._intercepted:
                     self._intercepted[bid] = b
 
@@ -260,8 +263,13 @@ class YescapaPlaywright:
                         self._api_next[key] = url
                     print(f"    API [{key}]: count={data['count']}")
             results = data if isinstance(data, list) else data.get("results", [])
+            ms_l = re.search(r"meta_state=([^&]+)", url)
+            st_l = re.search(r"[?&]state=([^&]+)", url)
+            list_key = (ms_l.group(1) + (f"/{st_l.group(1)}" if st_l else "")) if ms_l else None
             for b in results:
                 bid = b.get("id")
+                if bid and list_key:
+                    self._seen_by_key.setdefault(list_key, set()).add(bid)
                 if bid and bid not in self._intercepted:
                     self._intercepted[bid] = b
         except Exception:

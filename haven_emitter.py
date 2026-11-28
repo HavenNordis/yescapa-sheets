@@ -73,7 +73,22 @@ def capture_diagnosis(yp, erros=None) -> str:
             if k in api_totals:
                 cap = _captured(yp, k)
                 if api_totals[k] != cap:
-                    partes.append(f"{k}: api={api_totals[k]} capturadas={cap}")
+                    txt = f"{k}: api={api_totals[k]} capturadas={cap}"
+                    vistas = (getattr(yp, "_seen_by_key", {}) or {}).get(k)
+                    if vistas is not None:
+                        inter = getattr(yp, "_intercepted", {}) or {}
+                        fora = {}
+                        for bid in vistas:
+                            b = inter.get(bid) or {}
+                            g = HS._row_group(str(b.get("state")), str(b.get("meta_state")))
+                            if g != k:
+                                nome = g or f"{b.get('meta_state')}/{b.get('state')}"
+                                fora[nome] = fora.get(nome, 0) + 1
+                        txt += f" vistas na lista={len(vistas)}"
+                        if fora:
+                            txt += " guardadas noutro estado=" + ",".join(
+                                f"{HQ._safe(n, 40)}:{c}" for n, c in sorted(fora.items()))
+                    partes.append(txt)
         arq = getattr(yp, "archived_api_total", None)
         soma = sum(api_totals.get(k, 0) or 0 for k in HS.ARCHIVED_KEYS)
         if arq is None:
