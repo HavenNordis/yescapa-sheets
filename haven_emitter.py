@@ -30,6 +30,38 @@ def _captured(yp, key: str) -> int:
                if b.get("meta_state") == meta and (state is None or b.get("state") == state))
 
 
+def _reconcile_overlap(yp, api_totals: dict, captured: dict) -> dict:
+    """A Yescapa pode listar a mesma reserva em duas listas (visto a 28/11/2026:
+    uma reserva na lista `confirmed` cujo estado próprio é archived/TO_COME).
+    Cada reserva segue uma só vez, no grupo do seu estado próprio; a contagem da
+    lista não-arquivada desce pelo nº de repetidas, e SÓ com prova positiva:
+    todas as reservas anunciadas nessa lista foram vistas e todas as que faltam
+    ao grupo estão capturadas noutro grupo coberto. Os grupos arquivados nunca
+    são ajustados (o total independente de arquivadas continua a valer)."""
+    out = dict(api_totals)
+    try:
+        seen = getattr(yp, "_seen_by_key", {}) or {}
+        inter = getattr(yp, "_intercepted", {}) or {}
+        for k in ("confirmed", "waiting", "todo"):
+            total = out.get(k)
+            if not isinstance(total, int) or total <= captured.get(k, 0):
+                continue
+            vistas = seen.get(k) or set()
+            if len(vistas) != total or any(bid not in inter for bid in vistas):
+                continue
+            noutro = [HS._row_group(str(inter[b].get("state")), str(inter[b].get("meta_state")))
+                      for b in vistas]
+            noutro = [g for g in noutro if g != k]
+            if any(g is None for g in noutro) or len(noutro) != total - captured.get(k, 0):
+                continue
+            out[k] = captured[k]
+            print(f"[haven] {len(noutro)} reserva(s) da lista {k} com estado próprio "
+                  f"{','.join(sorted(set(noutro)))}: contada(s) uma só vez", flush=True)
+    except Exception:
+        return dict(api_totals)
+    return out
+
+
 def build_capture_envelope(yp, yescapa_only, snapshot_at, event_id=None):
     """Devolve (envelope, erros). envelope=None se incompleto/ inválido.
     - api_totals CRUS (getattr _api_counts) — chave em falta = não recebido.
@@ -39,6 +71,7 @@ def build_capture_envelope(yp, yescapa_only, snapshot_at, event_id=None):
     try:
         api_totals = dict(getattr(yp, "_api_counts", {}) or {})   # CRU (pode faltar chaves)
         captured = {k: _captured(yp, k) for k in HS.BY_STATE_KEYS}
+        api_totals = _reconcile_overlap(yp, api_totals, captured)
         archived = getattr(yp, "archived_api_total", None)
         detail_ok = (getattr(yp, "detail_failures", 0) == 0)
         paginacao_ok = all(api_totals.get(k) == captured[k]
