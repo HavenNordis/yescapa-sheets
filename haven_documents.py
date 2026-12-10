@@ -8,13 +8,15 @@ RESERVAS (haven_sync) — env vars, fila e gate SEPARADOS. Não usa chaves Supab
 O que isto faz (lado EMISSOR):
   - Reaproveita os bytes do PDF que o robô já descarregou/gerou (sem novo scraping
     nem nova geração) e envia UM PDF de cada vez por HTTPS, multipart/form-data.
-  - Campos (contrato v0, a confirmar com o Desk antes da ativação):
+  - Endpoint: POST {HAVEN_DOCUMENTS_URL}/api/public/yescapa/documents (resolve_url()
+    aceita a origem ou o URL completo). Authorization: Bearer {HAVEN_DOCUMENTS_TOKEN}.
+  - Campos (exatamente estes, por esta ordem):
       event_id   identificador estável (reutilizado nas repetições do mesmo envio)
-      origem     "yescapa" | "tally_legado"
+      origem     "yescapa" | "tally_legado" (tally_legado só para checklist)
       referencia nº exato da reserva (yescapa) OU código original do form legado
       tipo       "contrato" | "seguro" | "checklist"
       sha256     hash do conteúdo original
-      file       o PDF original (<= 10 MB)
+      file       o PDF original em application/pdf (<= 10 MiB)
   - NUNCA envia links do Drive, faturas, documentos de identificação nem dados de
     cliente desnecessários. NUNCA regista PDFs, tokens ou links privados nos logs.
 
@@ -34,7 +36,11 @@ import uuid
 TIPOS = ("contrato", "seguro", "checklist")
 ORIGENS = ("yescapa", "tally_legado")
 
-MAX_PDF_BYTES = 10 * 1024 * 1024        # 10 MB — acima disto é rejeitado
+# Endpoint do Desk. HAVEN_DOCUMENTS_URL pode ser a origem (ex.: https://desk.test)
+# OU o URL completo; resolve_url() garante o caminho canónico em qualquer caso.
+DOCUMENTS_PATH = "/api/public/yescapa/documents"
+
+MAX_PDF_BYTES = 10 * 1024 * 1024        # 10 MiB — acima disto é rejeitado
 MAX_RESPONSE_BYTES = 65536              # corpo de resposta lido de forma LIMITADA
 HTTP_TIMEOUT_S = 20
 
@@ -58,6 +64,16 @@ def is_enabled() -> bool:
         and os.getenv("HAVEN_DOCUMENTS_URL", "").strip()
         and os.getenv("HAVEN_DOCUMENTS_TOKEN", "").strip()
     )
+
+
+def resolve_url() -> str:
+    """URL final do POST. Aceita em HAVEN_DOCUMENTS_URL a origem (https://desk.test)
+    OU o endpoint completo; em qualquer caso garante o caminho canónico
+    /api/public/yescapa/documents, sem o duplicar."""
+    base = os.environ["HAVEN_DOCUMENTS_URL"].strip().rstrip("/")
+    if base.endswith(DOCUMENTS_PATH):
+        return base
+    return base + DOCUMENTS_PATH
 
 
 # --- Helpers de conteúdo ---------------------------------------------------
@@ -111,6 +127,12 @@ def validate(meta: dict, pdf_bytes: bytes) -> list:
         e.append(f"origem inválida: {meta.get('origem')!r}")
     if meta.get("tipo") not in TIPOS:
         e.append(f"tipo inválido: {meta.get('tipo')!r}")
+    # 'tally_legado' é um atalho só para checklists antigas sem reserva Yescapa;
+    # contrato/seguro vêm sempre de uma reserva Yescapa (origem 'yescapa').
+    if meta.get("origem") == "tally_legado" and meta.get("tipo") != "checklist":
+        e.append("origem 'tally_legado' só é válida para checklist")
+    if meta.get("tipo") in ("contrato", "seguro") and meta.get("origem") != "yescapa":
+        e.append("contrato/seguro exigem origem 'yescapa'")
     ref = str(meta.get("referencia", "") or "")
     if not ref.strip():
         e.append("referencia vazia")
@@ -194,7 +216,9 @@ def send_document(meta: dict, pdf_bytes: bytes) -> dict:
     if erros:
         return {"skipped": True, "reason": "documento inválido", "erros": erros[:20]}
 
-    url = os.environ["HAVEN_DOCUMENTS_URL"].strip()
+    url = resolve_url()
+    if not url.lower().startswith("https://"):
+        return {"skipped": True, "reason": "URL não é HTTPS"}
     token = os.environ["HAVEN_DOCUMENTS_TOKEN"].strip()
     body, content_type = build_multipart(meta, pdf_bytes)
     req = urllib.request.Request(url, data=body, method="POST")

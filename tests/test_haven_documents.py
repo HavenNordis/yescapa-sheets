@@ -256,6 +256,20 @@ def test_desk_indisponivel_repete_sem_levantar(tmp_path):
     assert r["retry"] == 1 and q.counts().get("pending") == 1
 
 
+def test_retry_after_respeitado(tmp_path):
+    from datetime import timedelta
+    q = HDQ.HavenDocumentsQueue(_qpath(tmp_path))
+    meta = HD.build_meta("yescapa", REF, "seguro", PDF)
+    q.enqueue(meta, PDF)
+    t0 = HDQ._now()
+    resp = {"http": 503, "response": {}, "retry_after": 600}   # Retry-After = 10 min
+    q.process(lambda m, p: resp, now=t0)
+    it = q.get(meta["event_id"])
+    prox = HDQ.datetime.fromisoformat(it["next_attempt_at"].replace("Z", "+00:00"))
+    # Próxima tentativa respeita o Retry-After (>= ~10 min), não só o backoff base.
+    assert (prox - t0) >= timedelta(seconds=590)
+
+
 def test_tee_isolado_nunca_levanta(monkeypatch, tmp_path):
     vol = tmp_path / "vol"
     vol.mkdir()
@@ -362,3 +376,99 @@ def test_fila_corrompida_vai_para_quarentena(tmp_path):
     q = HDQ.HavenDocumentsQueue(p)
     assert q._items == [] and q.corrupt_quarantined     # começou nova, guardou a evidência
     assert os.path.exists(q.corrupt_quarantined)
+
+
+# --- Endpoint, HTTPS e regra de origem --------------------------------------
+
+def test_resolve_url_base_ou_completo(monkeypatch):
+    monkeypatch.setenv("HAVEN_DOCUMENTS_URL", "https://desk.example.test")
+    assert HD.resolve_url() == "https://desk.example.test/api/public/yescapa/documents"
+    monkeypatch.setenv("HAVEN_DOCUMENTS_URL", "https://desk.example.test/")
+    assert HD.resolve_url() == "https://desk.example.test/api/public/yescapa/documents"
+    # URL já completo não duplica o caminho
+    monkeypatch.setenv("HAVEN_DOCUMENTS_URL", "https://desk.example.test/api/public/yescapa/documents")
+    assert HD.resolve_url() == "https://desk.example.test/api/public/yescapa/documents"
+
+
+def test_send_rejeita_url_nao_https(monkeypatch):
+    monkeypatch.setenv("HAVEN_DOCUMENTS_ENABLED", "true")
+    monkeypatch.setenv("HAVEN_DOCUMENTS_URL", "http://desk.example.test")   # sem S
+    monkeypatch.setenv("HAVEN_DOCUMENTS_TOKEN", "tok_" + "x" * 40)
+    meta = HD.build_meta("yescapa", REF, "contrato", PDF)
+    res = HD.send_document(meta, PDF)
+    assert res.get("skipped") and "HTTPS" in res["reason"]
+    assert HD.classify(res) == "parar"
+
+
+def test_validate_tally_legado_so_checklist():
+    # contrato/seguro com origem tally_legado → inválido
+    m = HD.build_meta("tally_legado", "T-1", "contrato", PDF)
+    assert any("tally_legado" in e for e in HD.validate(m, PDF))
+    # checklist com tally_legado → válido
+    m2 = HD.build_meta("tally_legado", "T-1", "checklist", PDF)
+    assert HD.validate(m2, PDF) == []
+    # contrato exige origem yescapa (outra origem é barrada antes mesmo da regra)
+    m3 = HD.build_meta("yescapa", REF, "contrato", PDF)
+    assert HD.validate(m3, PDF) == []
+
+
+# --- Independência Drive <-> Desk (item 1) ----------------------------------
+
+def test_deliver_document_independente_do_drive(monkeypatch):
+    import drive_archiver as DA
+    chamadas = []
+    monkeypatch.setattr(DA, "_tee_haven_document", lambda ref, fn, b: chamadas.append((ref, fn, b)))
+    # 1) Drive OK → devolve url e o Desk também é chamado
+    monkeypatch.setattr(DA, "upload_pdf", lambda drive, b, name, fid: "FID1")
+    monkeypatch.setattr(DA, "file_url", lambda fid: "url://" + fid)
+    url, ok = DA.deliver_document(object(), "folder", "Contrato.pdf", PDF, REF)
+    assert ok is True and url == "url://FID1"
+    assert chamadas[-1] == (REF, "Contrato.pdf", PDF)
+    # 2) Drive FALHA → Desk continua a ser chamado (envio não depende do Drive)
+    def _boom(*a, **k):
+        raise RuntimeError("drive down")
+    monkeypatch.setattr(DA, "upload_pdf", _boom)
+    url2, ok2 = DA.deliver_document(object(), "folder", "Seguro.pdf", PDF, REF)
+    assert ok2 is False and url2 is None
+    assert chamadas[-1] == (REF, "Seguro.pdf", PDF)         # enfileirado na mesma
+
+
+def test_deliver_document_falha_desk_nao_bloqueia_drive(monkeypatch):
+    import drive_archiver as DA
+    monkeypatch.setattr(DA, "upload_pdf", lambda drive, b, name, fid: "FID2")
+    monkeypatch.setattr(DA, "file_url", lambda fid: "url://" + fid)
+    def _boom(*a, **k):
+        raise RuntimeError("desk down")
+    monkeypatch.setattr(DA, "_tee_haven_document", _boom)
+    url, ok = DA.deliver_document(object(), "folder", "Contrato.pdf", PDF, REF)
+    assert ok is True and url == "url://FID2"               # Drive intacto apesar do Desk
+
+
+# --- Ferramenta de reenvio manual (item 4) ----------------------------------
+
+def test_resend_parse_ids_dedup():
+    import haven_docs_resend as RS
+    assert RS.parse_ids("3799211, 3825132;3799211,, 3801825") == ["3799211", "3825132", "3801825"]
+
+
+def test_resend_validate_args():
+    import haven_docs_resend as RS
+    assert any("sem reenvio em massa" in e for e in RS.validate_args([], ["contrato"], "yescapa"))
+    assert RS.validate_args(["1"] * (RS.MAX_IDS + 1), ["checklist"], "yescapa")
+    assert any("tally_legado" in e for e in RS.validate_args(["1"], ["contrato"], "tally_legado"))
+    assert RS.validate_args(["3799211"], ["checklist"], "tally_legado") == []
+    assert RS.validate_args(["3799211"], ["contrato", "seguro"], "yescapa") == []
+
+
+def test_resend_folder_id():
+    import haven_docs_resend as RS
+    assert RS._folder_id("https://drive.google.com/drive/folders/ABC_123-xyz") == "ABC_123-xyz"
+    assert RS._folder_id("") is None
+
+
+def test_resend_build_plan_nao_expoe_bytes():
+    import haven_docs_resend as RS
+    p = RS.build_plan(REF, "contrato", "yescapa", PDF)
+    assert p["erros"] == [] and p["size"] == len(PDF)
+    assert p["sha256_12"] == HD.sha256_hex(PDF)[:12]
+    assert MARKER.decode() not in str(p)                    # plano não contém os bytes

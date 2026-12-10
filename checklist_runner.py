@@ -553,6 +553,10 @@ def run() -> dict:
         try:
             data = tally_to_checklist_data(answers, booking, sub.get("respostas"), field_override)
             pdf = generate_checklist_pdf(data)
+            # Desk ANTES do Drive, para separar as duas entregas: a fila do Desk
+            # não depende do upload ao Drive (reutiliza estes mesmos bytes). No-op
+            # se desligado; nunca levanta (não pode quebrar o Drive/planilha).
+            _tee_haven_checklist(ref, pdf)
             nome = full_guest_name(booking)
             folder_id = resolve_booking_folder(
                 drive, DRIVE_DOCS_ROOT_FOLDER_ID, ref, nome, booking,
@@ -566,9 +570,6 @@ def run() -> dict:
                 fid = update_pdf(drive, pdf, existing)
             else:
                 fid = upload_pdf(drive, pdf, filename, folder_id)
-
-            # Reaproveita os mesmos bytes da checklist p/ o Haven Desk (no-op se desligado).
-            _tee_haven_checklist(ref, pdf)
 
             # Formulário Tally como documento SEPARADO (ícone próprio na app).
             # Nome sem "checklist"/"check-in" para não colidir com a deteção da checklist.
