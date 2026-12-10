@@ -161,3 +161,51 @@ def test_is_direct_booking():
     assert is_direct_booking({"ID": "RD261026153000", "Estado Meta": "cancelled", "Estado": "CANCELLED_OWNER"}) is False
     assert is_direct_booking({"ID": "3391737", "Estado Meta": "confirmed", "Estado": ""}) is False
     assert is_direct_booking({"ID": "", "Estado Meta": "confirmed", "Estado": ""}) is False
+
+
+def test_is_booking_specific():
+    from drive_archiver import is_booking_specific
+    bid = "3799211"
+    # Documentos concretos da reserva.
+    assert is_booking_specific("https://www.yescapa.pt/minhas-reservas/3799211/documentos/atencao/?token=x", bid) is True
+    assert is_booking_specific("https://www.yescapa.pt/minhas-reservas/3799211/documentos/", bid) is True
+    assert is_booking_specific("https://www.yescapa.pt/minhas-viagens/factura_aluguer_3799211.pdf", bid) is True
+    assert is_booking_specific("https://x.pt/qualquer.pdf", bid) is True
+    # Paginas genericas do site — NAO sao documentos da reserva.
+    assert is_booking_specific("https://www.yescapa.pt/insurance", bid) is False
+    assert is_booking_specific("https://www.yescapa.pt/rental-contract", bid) is False
+
+
+def test_choose_documents_prefere_certificado_real():
+    # Regressao real: o Yescapa passou a mostrar na pagina da reserva links
+    # genericos de "Seguro" (-> /insurance). Como /insurance ordena antes de
+    # /minhas-reservas, a logica antiga escolhia a pagina generica e o download
+    # devolvia HTML (nao-PDF) -> aguarda_documentos para sempre.
+    from drive_archiver import choose_documents
+    cert = "https://www.yescapa.pt/minhas-reservas/3799211/documentos/atencao/?email=info@havennordis.com&token=abc"
+    contrato = "https://www.yescapa.pt/minhas-reservas/3799211/documentos/"
+    urls = {
+        "https://www.yescapa.pt/insurance",
+        cert,
+        contrato,
+        "https://www.yescapa.pt/rental-contract",
+    }
+    labels = {
+        "https://www.yescapa.pt/insurance": "Seguro de aluguer",
+        cert: "Certificado de seguro",
+        contrato: "Contrato de aluguer a imprimir",
+        "https://www.yescapa.pt/rental-contract": "Contrato de aluguer",
+    }
+    found = choose_documents(urls, labels, "3799211")
+    assert found["Seguro.pdf"] == cert
+    assert found["Contrato.pdf"] == contrato
+
+
+def test_choose_documents_so_generico_nao_inventa():
+    # Sem documento especifico, o unico candidato de seguro e a pagina generica.
+    # Nao ha fonte melhor; o download fara o papel de "not_ready" a jusante.
+    from drive_archiver import choose_documents
+    urls = {"https://www.yescapa.pt/insurance"}
+    labels = {"https://www.yescapa.pt/insurance": "Seguro de aluguer"}
+    found = choose_documents(urls, labels, "3799211")
+    assert found.get("Seguro.pdf") == "https://www.yescapa.pt/insurance"

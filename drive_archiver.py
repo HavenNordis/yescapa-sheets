@@ -218,6 +218,40 @@ def _walk_urls(obj, out: set):
             out.add(s)
 
 
+def is_booking_specific(url: str, booking_id: str) -> bool:
+    """True se o URL aponta para um documento concreto da reserva (ex.:
+    /minhas-reservas/<id>/documentos/..., /minhas-viagens/factura_...pdf) e
+    não para uma página genérica do site (ex.: /insurance, /rental-contract).
+    """
+    low = str(url).lower()
+    return (
+        f"/{booking_id}" in low
+        or "minhas-reservas" in low
+        or "minhas-viagens" in low
+        or low.split("?", 1)[0].rstrip("/").endswith(".pdf")
+    )
+
+
+def choose_documents(urls, labels: dict, booking_id: str) -> dict:
+    """Escolhe um URL por categoria (Contrato/Seguro/Fatura.pdf), preferindo os
+    documentos específicos da reserva sobre páginas genéricas do site.
+
+    Sem esta preferência, o link genérico "Seguro de aluguer" (→ /insurance)
+    colidia com o "Certificado de seguro" real e, por ordenação alfabética
+    (/insurance < /minhas-reservas), ganhava — o download devolvia HTML e a
+    reserva ficava eternamente em aguarda_documentos. `labels` é {url: texto}.
+    """
+    def rank(u):
+        return (0 if is_booking_specific(u, booking_id) else 1, u)
+
+    found = {}
+    for u in sorted(urls, key=rank):
+        fn = classify_document(u, labels.get(u, ""))
+        if fn and fn not in found:
+            found[fn] = u
+    return found
+
+
 # --- Google (service account — partilhado com o yescapa_sheets.py) --------
 
 def get_google_clients():
@@ -474,12 +508,9 @@ def scrape_booking_documents(page, booking_id: str) -> dict:
         for u in sorted(all_urls):
             log(f"      · [{classify_document(u, dom_label.get(u, '')) or '?'}] {u[:150]}")
 
-    # Classificar — primeira URL que cair em cada categoria.
-    found = {}
-    for u in sorted(all_urls):
-        fn = classify_document(u, dom_label.get(u, ""))
-        if fn and fn not in found:
-            found[fn] = u
+    # Classificar — um URL por categoria, preferindo o documento específico da
+    # reserva sobre páginas genéricas do site (ver choose_documents).
+    found = choose_documents(all_urls, dom_label, booking_id)
     if not found:
         log(f"    [scrape #{booking_id}] nenhum documento encontrado na página")
     return found
