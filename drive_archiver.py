@@ -650,6 +650,26 @@ def resolve_booking_folder(drive, root_id, ref, nome, row):
     return find_or_create_booking_folder(drive, ref, nome, year_folder)
 
 
+# --- Hook opcional: envio ao Haven Desk (DESLIGADO por omissão) ------------
+
+_HAVEN_DOC_TIPO = {"Contrato.pdf": "contrato", "Seguro.pdf": "seguro"}
+
+
+def _tee_haven_document(ref, filename: str, pdf_bytes: bytes) -> None:
+    """Reaproveita os MESMOS bytes do PDF já descarregado para (opcionalmente) os
+    enviar ao Haven Desk, sem novo scraping. No-op sem a integração ligada e
+    totalmente isolado: nunca levanta — não pode quebrar o arquivo no Drive.
+    Só contrato e seguro; a FATURA nunca segue para o Desk."""
+    tipo = _HAVEN_DOC_TIPO.get(filename)
+    if not tipo:
+        return
+    try:
+        import haven_documents_emitter as HDE
+        HDE.tee_document("yescapa", str(ref), tipo, pdf_bytes)
+    except Exception:
+        pass
+
+
 # --- Orquestração ---------------------------------------------------------
 
 def run() -> dict:
@@ -849,6 +869,8 @@ def run() -> dict:
                 try:
                     fid = upload_pdf(drive, pdf, fn, folder_id)
                     doc_links[fn] = file_url(fid)
+                    # Reaproveita os mesmos bytes p/ o Haven Desk (no-op se desligado).
+                    _tee_haven_document(ref, fn, pdf)
                 except Exception as e:
                     log(f"    ✗ upload falhou ({type(e).__name__}: {e})")
                     falhas.append(fn)

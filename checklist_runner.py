@@ -443,6 +443,19 @@ def upsert_state(ws, state_map: dict, sid: str, booking_id: str, estado: str,
     state_map[sid].update({"estado": estado})
 
 
+# --- Hook opcional: envio da checklist ao Haven Desk (DESLIGADO por omissão) -
+
+def _tee_haven_checklist(ref, pdf_bytes: bytes) -> None:
+    """Reaproveita os MESMOS bytes da checklist já gerada para (opcionalmente) a
+    enviar ao Haven Desk, sem a gerar outra vez. No-op sem a integração ligada e
+    totalmente isolado: nunca levanta — não pode quebrar o Drive/planilha."""
+    try:
+        import haven_documents_emitter as HDE
+        HDE.tee_document("yescapa", str(ref), "checklist", pdf_bytes)
+    except Exception:
+        pass
+
+
 # --- Orquestração ---------------------------------------------------------
 
 def run() -> dict:
@@ -553,6 +566,9 @@ def run() -> dict:
                 fid = update_pdf(drive, pdf, existing)
             else:
                 fid = upload_pdf(drive, pdf, filename, folder_id)
+
+            # Reaproveita os mesmos bytes da checklist p/ o Haven Desk (no-op se desligado).
+            _tee_haven_checklist(ref, pdf)
 
             # Formulário Tally como documento SEPARADO (ícone próprio na app).
             # Nome sem "checklist"/"check-in" para não colidir com a deteção da checklist.
