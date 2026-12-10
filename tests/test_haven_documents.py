@@ -401,6 +401,102 @@ def test_sem_segredos_nos_logs(tmp_path, capsys):
     assert "900000000000001" not in out                # nunca a referência da reserva
 
 
+# --- Concorrência: lost update entre duas instâncias (bug reportado) --------
+
+def test_duas_instancias_nao_perdem_registo(tmp_path):
+    """Reproduz o bug: duas instâncias abrem o MESMO índice (vazio), uma enfileira
+    o contrato e a outra o seguro. Com o lock + releitura, nenhum se perde."""
+    p = _qpath(tmp_path)
+    q1 = HDQ.HavenDocumentsQueue(p)
+    q2 = HDQ.HavenDocumentsQueue(p)                    # abriu antes de q1 gravar
+    q1.enqueue(HD.build_meta("yescapa", REF, "contrato", PDF), PDF)
+    q2.enqueue(HD.build_meta("yescapa", REF, "seguro", PDF), PDF)
+
+    q3 = HDQ.HavenDocumentsQueue(p)                    # reabre do disco
+    assert {it["tipo"] for it in q3._items} == {"contrato", "seguro"}
+    for tipo in ("contrato", "seguro"):
+        eid = HD.make_event_id("yescapa", REF, tipo, HD.sha256_hex(PDF))
+        assert os.path.exists(q3._blob_path(eid))      # ambos os PDFs em disco
+
+
+def test_enqueue_concorrente_threads(tmp_path):
+    import threading
+    p = _qpath(tmp_path)
+    N = 12
+    barrier = threading.Barrier(N)
+    erros = []
+
+    def worker(i):
+        try:
+            q = HDQ.HavenDocumentsQueue(p)             # instância própria por thread
+            meta = HD.build_meta("yescapa", f"90000000{i:04d}", "contrato", PDF)
+            barrier.wait()                             # arrancam todas juntas
+            q.enqueue(meta, PDF)
+        except Exception as e:                         # pragma: no cover
+            erros.append(repr(e))
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(N)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert erros == []
+    q = HDQ.HavenDocumentsQueue(p)
+    assert len(q._items) == N                          # nenhum lost update
+    assert len({it["event_id"] for it in q._items}) == N
+
+
+def test_reenvio_seletivo_durante_rotina_automatica(tmp_path):
+    """Reenvio manual (só seguro) a correr ao mesmo tempo que a rotina automática
+    (toda a fila). Cada documento é entregue EXATAMENTE uma vez e nada se perde."""
+    import threading
+    p = _qpath(tmp_path)
+    setup = HDQ.HavenDocumentsQueue(p)
+    m_c = HD.build_meta("yescapa", REF, "contrato", PDF)
+    m_s = HD.build_meta("yescapa", REF, "seguro", PDF)
+    setup.enqueue(m_c, PDF)
+    setup.enqueue(m_s, PDF)
+
+    enviados = []
+    slock = threading.Lock()
+
+    def send_fn(meta, pdf):
+        with slock:
+            enviados.append(meta["event_id"])
+        return ACEITE
+
+    barrier = threading.Barrier(2)
+
+    def auto():
+        HDQ.HavenDocumentsQueue(p); barrier.wait()
+        HDQ.HavenDocumentsQueue(p).process(send_fn)
+
+    def manual():
+        HDQ.HavenDocumentsQueue(p); barrier.wait()
+        HDQ.HavenDocumentsQueue(p).process(send_fn, only={m_s["event_id"]})
+
+    ta = threading.Thread(target=auto)
+    tm = threading.Thread(target=manual)
+    ta.start(); tm.start(); ta.join(); tm.join()
+
+    assert len(enviados) == len(set(enviados))                 # sem entrega duplicada
+    assert set(enviados) == {m_c["event_id"], m_s["event_id"]}  # ambos entregues
+    q = HDQ.HavenDocumentsQueue(p)
+    assert q.counts().get("done") == 2                         # nenhum registo perdido
+
+
+def test_confirmacao_gravada_antes_de_remover_pdf(tmp_path, monkeypatch):
+    q = HDQ.HavenDocumentsQueue(_qpath(tmp_path))
+    meta = HD.build_meta("yescapa", REF, "contrato", PDF)
+    q.enqueue(meta, PDF)
+    # Mesmo que a remoção do blob não aconteça, a confirmação 'done' já foi gravada.
+    monkeypatch.setattr(q, "_remove_blob", lambda eid: None)
+    q.process(lambda m, p: ACEITE)
+    reaberta = HDQ.HavenDocumentsQueue(_qpath(tmp_path))
+    rec = reaberta.get(meta["event_id"])
+    assert rec and rec["status"] == "done"             # persistido independente do blob
+
+
 # --- Fila corrompida: quarentena sem perder evidência -----------------------
 
 def test_fila_corrompida_vai_para_quarentena(tmp_path):

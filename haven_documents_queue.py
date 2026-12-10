@@ -11,6 +11,10 @@ não cabem no índice JSON. Guardamos:
 As repetições reutilizam SEMPRE o mesmo event_id e os MESMOS bytes (o blob).
 
 Garantias herdadas da fila de reservas:
+  - CONCORRÊNCIA: o ciclo ler-modificar-gravar (enqueue/process/requeue) corre dentro
+    de um lock entre PROCESSOS e relê o índice ANTES de mutar. Assim o automático e o
+    reenvio manual não se sobrepõem (sem lost update); tornar o os.replace atómico não
+    bastava. A confirmação (status 'done') é gravada ANTES de o PDF ser removido.
   - enqueue TRANSACIONAL: o item só fica disponível depois de blob + índice
     persistirem; se algo falhar, desfaz-se (blob e registo) e a exceção propaga.
   - índice corrompido → quarentena sem apagar a evidência; se a quarentena falhar,
@@ -32,6 +36,57 @@ import time as _time
 from datetime import datetime, timezone, timedelta
 
 import haven_documents as HD
+
+# Lock entre PROCESSOS (não só threads): fcntl em POSIX (Railway/Linux),
+# msvcrt em Windows (dev/local). Serializa o ciclo ler-modificar-gravar do índice.
+try:
+    import fcntl as _fcntl
+    _HAVE_FCNTL = True
+except ImportError:                     # Windows
+    _HAVE_FCNTL = False
+    import msvcrt as _msvcrt
+
+
+class _InterProcessLock:
+    """Lock exclusivo, entre processos, via ficheiro sidecar. Bloqueante.
+    Protege TODO o ciclo ler-modificar-gravar — não basta tornar o os.replace
+    atómico, porque duas instâncias que leram o índice antes de gravar perder-se-iam
+    uma à outra (lost update)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._fd = None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self._fd = open(self.path, "a+")
+        if _HAVE_FCNTL:
+            _fcntl.flock(self._fd.fileno(), _fcntl.LOCK_EX)     # bloqueia até obter
+        else:
+            while True:                                         # msvcrt: tentar até obter
+                try:
+                    self._fd.seek(0)
+                    _msvcrt.locking(self._fd.fileno(), _msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    _time.sleep(0.05)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if _HAVE_FCNTL:
+                _fcntl.flock(self._fd.fileno(), _fcntl.LOCK_UN)
+            else:
+                self._fd.seek(0)
+                _msvcrt.locking(self._fd.fileno(), _msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            try:
+                self._fd.close()
+            except OSError:
+                pass
+            self._fd = None
 
 BASE_BACKOFF_S = 60
 MAX_BACKOFF_S = 900            # 15 min (inclui jitter)
@@ -107,7 +162,19 @@ class HavenDocumentsQueue:
         """`path` é o ficheiro de índice JSON; os blobs ficam em <dir>/blobs/."""
         self.path = path
         self.blobs_dir = os.path.join(os.path.dirname(path) or ".", "blobs")
+        self.lock_path = path + ".lock"
         self.corrupt_quarantined = None
+        self._items = self._load()
+
+    # --- concorrência entre processos --------------------------------------
+
+    def _lock(self):
+        """Lock exclusivo entre processos (ver _InterProcessLock)."""
+        return _InterProcessLock(self.lock_path)
+
+    def _reload(self):
+        """Relê o índice do disco. DEVE correr DENTRO do lock, imediatamente antes
+        de mutar, para apanhar o que outro processo gravou entretanto."""
         self._items = self._load()
 
     # --- persistência do índice --------------------------------------------
@@ -185,32 +252,34 @@ class HavenDocumentsQueue:
         if erros:
             raise ValueError("documento inválido: " + "; ".join(erros[:5]))
         eid = meta["event_id"]
-        if any(it["event_id"] == eid for it in self._items):
-            return False
-        self._write_blob(eid, pdf_bytes)
-        rec = {
-            "event_id": eid,
-            "origem": meta["origem"],
-            "referencia": meta["referencia"],
-            "tipo": meta["tipo"],
-            "sha256": meta["sha256"],
-            "size": int(meta.get("size") or len(pdf_bytes)),
-            "status": "pending",
-            "attempts": 0,
-            "first_attempt_at": None,
-            "next_attempt_at": _iso(_now()),
-            "delayed": False,
-            "last_action": None,
-            "last_code": None,
-        }
-        self._items.append(rec)
-        try:
-            self._save()
-        except Exception:
-            self._items.pop()
-            self._remove_blob(eid)
-            raise
-        return True
+        with self._lock():
+            self._reload()                      # vê o que outra instância já gravou
+            if any(it["event_id"] == eid for it in self._items):
+                return False                    # idempotente: não duplica
+            self._write_blob(eid, pdf_bytes)
+            rec = {
+                "event_id": eid,
+                "origem": meta["origem"],
+                "referencia": meta["referencia"],
+                "tipo": meta["tipo"],
+                "sha256": meta["sha256"],
+                "size": int(meta.get("size") or len(pdf_bytes)),
+                "status": "pending",
+                "attempts": 0,
+                "first_attempt_at": None,
+                "next_attempt_at": _iso(_now()),
+                "delayed": False,
+                "last_action": None,
+                "last_code": None,
+            }
+            self._items.append(rec)
+            try:
+                self._save()
+            except Exception:
+                self._items.pop()
+                self._remove_blob(eid)
+                raise
+            return True
 
     def _meta_of(self, it: dict) -> dict:
         return {k: it[k] for k in ("event_id", "origem", "referencia", "tipo", "sha256", "size")}
@@ -248,72 +317,80 @@ class HavenDocumentsQueue:
         start = _time.monotonic()
         feitos = 0
         novos_atrasados = 0
-        for it in self.due(now, only=only):
-            if feitos >= max_requests or (_time.monotonic() - start) > time_budget_s:
-                break
-            pdf = self._read_blob(it["event_id"])
-            if pdf is None or HD.sha256_hex(pdf) != it.get("sha256"):
-                # Sem bytes íntegros não se envia (nunca inventar/adivinhar).
-                it["status"] = "fatal"
-                it["last_code"] = "blob_indisponivel"
-                resumo["sem_blob"] += 1
-                _log_delivery("sem_blob", {"error_code": "blob_indisponivel"}, "",
-                              it.get("tipo"), it.get("origem"), it.get("attempts", 0))
+        # Todo o ciclo decorre dentro do lock entre processos, com releitura prévia:
+        # a rotina automática e o reenvio manual nunca interleavam escritas ao índice.
+        with self._lock():
+            self._reload()
+            for it in self.due(now, only=only):
+                if feitos >= max_requests or (_time.monotonic() - start) > time_budget_s:
+                    break
+                pdf = self._read_blob(it["event_id"])
+                if pdf is None or HD.sha256_hex(pdf) != it.get("sha256"):
+                    # Sem bytes íntegros não se envia (nunca inventar/adivinhar).
+                    it["status"] = "fatal"
+                    it["last_code"] = "blob_indisponivel"
+                    resumo["sem_blob"] += 1
+                    _log_delivery("sem_blob", {"error_code": "blob_indisponivel"}, "",
+                                  it.get("tipo"), it.get("origem"), it.get("attempts", 0))
+                    self._save()
+                    continue
+
+                if it["first_attempt_at"] is None:
+                    it["first_attempt_at"] = _iso(now)
+                it["attempts"] += 1
+                feitos += 1
+                try:
+                    result = send_fn(self._meta_of(it), pdf)
+                except Exception:
+                    result = {"error_code": "transport_error"}
+                action = HD.classify(result)
+                it["last_action"] = action
+                code = HD._code_of(result) if isinstance(result, dict) else ""
+                _log_delivery(action, result, code, it.get("tipo"), it.get("origem"), it["attempts"])
+
+                if action == "done":
+                    # Persiste a CONFIRMAÇÃO antes de apagar o PDF: se algo falhar
+                    # a seguir, o índice já diz 'done' (não se reenvia nem se perde).
+                    it["status"] = "done"
+                    self._save()
+                    self._remove_blob(it["event_id"])
+                    resumo["done"] += 1
+                    continue
+                elif action == "review":
+                    it["status"] = "review"
+                    it["last_code"] = code
+                    resumo["review"] += 1
+                elif action == "fatal":
+                    it["status"] = "fatal"
+                    it["last_code"] = code
+                    resumo["fatal"] += 1
+                elif action == "parar":
+                    it["attempts"] -= 1
+                    resumo["parar"] += 1
+                    resumo["parou_lote"] = True
+                    self._save()
+                    break
+                else:  # retry
+                    resumo["retry"] += 1
+                    ra = result.get("retry_after", 0) if isinstance(result, dict) else 0
+                    delay = max(int(ra or 0), self._backoff(it["attempts"]))
+                    it["next_attempt_at"] = _iso(now + timedelta(seconds=delay))
+                    first = datetime.fromisoformat(it["first_attempt_at"].replace("Z", "+00:00"))
+                    if (now - first).total_seconds() > GIVE_UP_AFTER_S:
+                        if not it.get("delayed"):
+                            it["delayed"] = True
+                            novos_atrasados += 1
+                        resumo["delayed"] += 1
                 self._save()
-                continue
 
-            if it["first_attempt_at"] is None:
-                it["first_attempt_at"] = _iso(now)
-            it["attempts"] += 1
-            feitos += 1
-            try:
-                result = send_fn(self._meta_of(it), pdf)
-            except Exception:
-                result = {"error_code": "transport_error"}
-            action = HD.classify(result)
-            it["last_action"] = action
-            code = HD._code_of(result) if isinstance(result, dict) else ""
-            _log_delivery(action, result, code, it.get("tipo"), it.get("origem"), it["attempts"])
-
-            if action == "done":
-                it["status"] = "done"
-                self._remove_blob(it["event_id"])
-                resumo["done"] += 1
-            elif action == "review":
-                it["status"] = "review"
-                it["last_code"] = code
-                resumo["review"] += 1
-            elif action == "fatal":
-                it["status"] = "fatal"
-                it["last_code"] = code
-                resumo["fatal"] += 1
-            elif action == "parar":
-                it["attempts"] -= 1
-                resumo["parar"] += 1
-                resumo["parou_lote"] = True
-                self._save()
-                break
-            else:  # retry
-                resumo["retry"] += 1
-                ra = result.get("retry_after", 0) if isinstance(result, dict) else 0
-                delay = max(int(ra or 0), self._backoff(it["attempts"]))
-                it["next_attempt_at"] = _iso(now + timedelta(seconds=delay))
-                first = datetime.fromisoformat(it["first_attempt_at"].replace("Z", "+00:00"))
-                if (now - first).total_seconds() > GIVE_UP_AFTER_S:
-                    if not it.get("delayed"):
-                        it["delayed"] = True
-                        novos_atrasados += 1
-                    resumo["delayed"] += 1
-            self._save()
-
-        if novos_atrasados:
-            print(f"[haven-docs] ALERTA: {novos_atrasados} envio(s) pendente(s) há "
-                  f"mais de 24h; continuam elegíveis para recuperação.", flush=True)
-        if resumo["review"]:
-            print(f"[haven-docs] ALERTA: {resumo['review']} documento(s) marcados para "
-                  f"REVISÃO (conflito de referência / código sem ligação).", flush=True)
-        resumo["restantes"] = len(self.due(now, only=only))
-        self._compact()
+            if novos_atrasados:
+                print(f"[haven-docs] ALERTA: {novos_atrasados} envio(s) pendente(s) há "
+                      f"mais de 24h; continuam elegíveis para recuperação.", flush=True)
+            if resumo["review"]:
+                print(f"[haven-docs] ALERTA: {resumo['review']} documento(s) marcados para "
+                      f"REVISÃO (conflito de referência / código sem ligação).", flush=True)
+            resumo["restantes"] = len(self.due(now, only=only))
+            self._compact()
         return resumo
 
     def _compact(self):
@@ -331,15 +408,17 @@ class HavenDocumentsQueue:
     def requeue(self, event_id: str) -> bool:
         """Retoma explícita (após resolver a revisão/credencial) SEM novo ID: volta
         um review/fatal a pending. Só funciona se o blob ainda existir."""
-        it = self.get(event_id)
-        if (it and it.get("status") in ("review", "fatal")
-                and self._read_blob(event_id) is not None):
-            it["status"] = "pending"
-            it["delayed"] = False
-            it["next_attempt_at"] = _iso(_now())
-            self._save()
-            return True
-        return False
+        with self._lock():
+            self._reload()
+            it = self.get(event_id)
+            if (it and it.get("status") in ("review", "fatal")
+                    and self._read_blob(event_id) is not None):
+                it["status"] = "pending"
+                it["delayed"] = False
+                it["next_attempt_at"] = _iso(_now())
+                self._save()
+                return True
+            return False
 
     def get(self, event_id: str):
         for it in self._items:
