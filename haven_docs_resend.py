@@ -10,9 +10,9 @@ Checklist #<id>.pdf) — não volta a fazer scraping à Yescapa. Se o PDF não e
 no Drive, reporta "sem PDF" e NÃO inventa nada.
 
 Exemplos:
-  python haven_docs_resend.py --ids 3799211,3825132              # simulação (dry-run)
-  python haven_docs_resend.py --ids 3799211 --tipos seguro       # só o seguro
-  python haven_docs_resend.py --ids 3799211 --send               # enfileira e drena
+  python haven_docs_resend.py --ids 900000000001,900000000002    # simulação (dry-run)
+  python haven_docs_resend.py --ids 900000000001 --tipos seguro  # só o seguro
+  python haven_docs_resend.py --ids 900000000001 --send          # enfileira e drena
 
 A referência é sempre o ID EXATO (nunca por nome/email/data). origem 'tally_legado'
 só é aceite com --tipos checklist.

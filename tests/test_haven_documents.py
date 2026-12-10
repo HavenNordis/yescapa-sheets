@@ -482,7 +482,8 @@ def test_deliver_document_falha_desk_nao_bloqueia_drive(monkeypatch):
 
 def test_resend_parse_ids_dedup():
     import haven_docs_resend as RS
-    assert RS.parse_ids("3799211, 3825132;3799211,, 3801825") == ["3799211", "3825132", "3801825"]
+    assert RS.parse_ids("900000000001, 900000000002;900000000001,, 900000000003") == \
+        ["900000000001", "900000000002", "900000000003"]
 
 
 def test_resend_validate_args():
@@ -490,8 +491,8 @@ def test_resend_validate_args():
     assert any("sem reenvio em massa" in e for e in RS.validate_args([], ["contrato"], "yescapa"))
     assert RS.validate_args(["1"] * (RS.MAX_IDS + 1), ["checklist"], "yescapa")
     assert any("tally_legado" in e for e in RS.validate_args(["1"], ["contrato"], "tally_legado"))
-    assert RS.validate_args(["3799211"], ["checklist"], "tally_legado") == []
-    assert RS.validate_args(["3799211"], ["contrato", "seguro"], "yescapa") == []
+    assert RS.validate_args(["900000000001"], ["checklist"], "tally_legado") == []
+    assert RS.validate_args(["900000000001"], ["contrato", "seguro"], "yescapa") == []
 
 
 def test_resend_folder_id():
