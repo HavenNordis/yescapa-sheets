@@ -158,16 +158,19 @@ def main(argv=None) -> int:
               f"{len(em_falta)} em falta. Repete com --send para enviar.")
         return 0
 
-    # Envio real: enfileira (idempotente — duplicados não criam cópias) e drena.
+    # Envio real: enfileira (idempotente — duplicados não criam cópias) e drena
+    # APENAS os event_id destes IDs. Outros PDFs pendentes na fila ficam intactos.
     import haven_documents_emitter as HDE
     enfileirados = 0
+    alvo = set()
     for p in validos:
+        alvo.add(p["event_id"])
         r = HDE.tee_document(p["origem"], p["referencia"], p["tipo"], p["_bytes"])
         if r.get("enqueued"):
             enfileirados += 1
-    resultado = HDE.drain()
+    resultado = HDE.drain(only=alvo)
     print(f"Enfileirados {enfileirados}/{len(validos)} (restantes já estavam na fila). "
-          f"Drenagem: {resultado}")
+          f"Drenagem (só os IDs pedidos): {resultado}")
     return 0
 
 

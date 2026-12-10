@@ -270,6 +270,40 @@ def test_retry_after_respeitado(tmp_path):
     assert (prox - t0) >= timedelta(seconds=590)
 
 
+# --- Reenvio seletivo: só os IDs pedidos, com outros pendentes na fila -------
+
+def test_process_only_toca_so_nos_ids_pedidos(tmp_path):
+    q = HDQ.HavenDocumentsQueue(_qpath(tmp_path))
+    metas = {}
+    for tipo in ("contrato", "seguro", "checklist"):
+        m = HD.build_meta("yescapa", REF, tipo, PDF)
+        q.enqueue(m, PDF); metas[tipo] = m
+    # PDF doutra reserva, já pendente — NÃO pode ser tocado pelo reenvio seletivo.
+    outro = HD.build_meta("yescapa", "900000000000002", "contrato", PDF2)
+    q.enqueue(outro, PDF2)
+    assert q.counts().get("pending") == 4
+
+    enviados = []
+    alvo = {metas["seguro"]["event_id"]}
+    r = q.process(lambda m, p: enviados.append(m["event_id"]) or ACEITE, only=alvo)
+    assert enviados == [metas["seguro"]["event_id"]]   # SÓ o seguro foi enviado
+    assert r["done"] == 1 and r["restantes"] == 0      # restantes conta só o alvo
+    assert q.counts().get("pending") == 3              # os outros 3 ficam intactos
+    assert q.get(outro["event_id"])["status"] == "pending"
+
+
+def test_drain_only_via_emitter(monkeypatch, tmp_path):
+    vol = tmp_path / "vol"
+    vol.mkdir()
+    _enable(monkeypatch, vol)
+    HDE.tee_document("yescapa", REF, "contrato", PDF)
+    e2 = HDE.tee_document("yescapa", REF, "seguro", PDF)
+    enviados = []
+    r = HDE.drain(send_fn=lambda m, p: enviados.append(m["tipo"]) or ACEITE,
+                  only={e2["event_id"]})
+    assert enviados == ["seguro"] and r["done"] == 1   # contrato fica pendente
+
+
 def test_tee_isolado_nunca_levanta(monkeypatch, tmp_path):
     vol = tmp_path / "vol"
     vol.mkdir()

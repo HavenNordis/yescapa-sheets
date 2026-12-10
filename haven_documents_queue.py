@@ -215,11 +215,16 @@ class HavenDocumentsQueue:
     def _meta_of(self, it: dict) -> dict:
         return {k: it[k] for k in ("event_id", "origem", "referencia", "tipo", "sha256", "size")}
 
-    def due(self, now=None):
+    def due(self, now=None, only=None):
+        """Pendentes já elegíveis. Se `only` (conjunto de event_id) for dado,
+        restringe a esses — usado pelo reenvio manual para tocar SÓ nos IDs pedidos,
+        mesmo que a fila tenha outros PDFs pendentes."""
         now = now or _now()
         out = []
         for it in self._items:
             if it.get("status") != "pending":
+                continue
+            if only is not None and it.get("event_id") not in only:
                 continue
             nxt = datetime.fromisoformat(it["next_attempt_at"].replace("Z", "+00:00"))
             if nxt <= now:
@@ -232,16 +237,18 @@ class HavenDocumentsQueue:
         return min(delay, MAX_BACKOFF_S)
 
     def process(self, send_fn, now=None, max_requests=DEFAULT_MAX_REQUESTS,
-                time_budget_s=DEFAULT_TIME_BUDGET_S) -> dict:
+                time_budget_s=DEFAULT_TIME_BUDGET_S, only=None) -> dict:
         """Drena as pendentes. `send_fn(meta, pdf_bytes)` devolve o formato de
-        haven_documents.send_document; a classificação decide a ação."""
+        haven_documents.send_document; a classificação decide a ação.
+        `only` (conjunto de event_id) limita o processamento a esses IDs — os
+        restantes PDFs pendentes na fila ficam intactos (reenvio manual seletivo)."""
         now = now or _now()
         resumo = {"done": 0, "retry": 0, "review": 0, "fatal": 0, "parar": 0,
                   "delayed": 0, "sem_blob": 0, "parou_lote": False, "restantes": 0}
         start = _time.monotonic()
         feitos = 0
         novos_atrasados = 0
-        for it in self.due(now):
+        for it in self.due(now, only=only):
             if feitos >= max_requests or (_time.monotonic() - start) > time_budget_s:
                 break
             pdf = self._read_blob(it["event_id"])
@@ -305,7 +312,7 @@ class HavenDocumentsQueue:
         if resumo["review"]:
             print(f"[haven-docs] ALERTA: {resumo['review']} documento(s) marcados para "
                   f"REVISÃO (conflito de referência / código sem ligação).", flush=True)
-        resumo["restantes"] = len(self.due(now))
+        resumo["restantes"] = len(self.due(now, only=only))
         self._compact()
         return resumo
 

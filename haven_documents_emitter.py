@@ -48,8 +48,10 @@ def tee_document(origem: str, referencia: str, tipo: str, pdf_bytes: bytes) -> d
         return {"skipped": True, "reason": "erro", "error": type(e).__name__}
 
 
-def drain(send_fn=None, max_requests=None, time_budget_s=None) -> dict:
-    """Drena a fila de documentos. No-op se desligado. Nunca levanta."""
+def drain(send_fn=None, max_requests=None, time_budget_s=None, only=None) -> dict:
+    """Drena a fila de documentos. No-op se desligado. Nunca levanta.
+    `only` (conjunto de event_id) limita a esses IDs — os restantes pendentes ficam
+    intactos (usado pelo reenvio manual seletivo)."""
     if not HD.is_enabled():
         return {"skipped": True, "reason": "desligado"}
     try:
@@ -62,6 +64,8 @@ def drain(send_fn=None, max_requests=None, time_budget_s=None) -> dict:
         kwargs["max_requests"] = max_requests
     if time_budget_s is not None:
         kwargs["time_budget_s"] = time_budget_s
+    if only is not None:
+        kwargs["only"] = only
     try:
         return q.process(send_fn or HD.send_document, **kwargs)
     except Exception as e:
