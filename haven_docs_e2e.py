@@ -66,10 +66,28 @@ def valid_ref(ref: str, origem: str) -> bool:
 
 
 def fake_pdf(ref: str, tipo: str, variante: str = "") -> bytes:
-    """PDF mínimo válido, rotulado, SEM dados de cliente. `variante` muda os bytes
-    (→ novo sha256 → novo event_id → versão nova no Desk)."""
-    extra = f" v={variante}" if variante else ""
-    return (f"%PDF-1.4\n% haven-docs e2e tipo={tipo} ref={ref}{extra} (ficticio)\n%%EOF\n").encode()
+    """PDF determinístico de uma página, sem dependências nem dados reais."""
+    label = f"E2E ficticio: {ref} / {tipo} / {variante}".encode("ascii", "backslashreplace")
+    label = label.replace(bytes([92]), bytes([92, 92])).replace(b"(", bytes([92])+b"(").replace(b")", bytes([92])+b")")
+    stream = b"BT /F1 14 Tf 50 780 Td (" + label + b") Tj ET"
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    doc = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(doc))
+        doc.extend(b"%d 0 obj\n" % i + obj + b"\nendobj\n")
+    xref = len(doc)
+    doc.extend(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1))
+    for offset in offsets:
+        doc.extend(b"%010d 00000 n \n" % offset)
+    doc.extend(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
+    return bytes(doc)
 
 
 def filename_for(ref: str, tipo: str) -> str:
@@ -177,6 +195,7 @@ def main(argv=None) -> int:
 
     import haven_documents_emitter as HDE
     alvo = {meta["event_id"] for meta, _ in plano}    # SÓ esta referência; nunca a fila histórica
+    failed = False
     for ciclo in range(1, max(1, args.repeat) + 1):
         enfileirados = 0
         for meta, pdf in plano:
@@ -184,7 +203,11 @@ def main(argv=None) -> int:
             if r.get("enqueued"):
                 enfileirados += 1
         resultado = HDE.drain(only=alvo)
+        failed = failed or bool(resultado.get("parou_lote")) or any(resultado.get(k) for k in ("fatal", "parar", "sem_blob", "review"))
         print(f"  ciclo {ciclo}: enfileirados={enfileirados}; drenagem={resultado}")
+    if failed:
+        print("Falha no envio de teste: consulta o resumo da fila.", file=sys.stderr)
+        return 4
     print("\nFeito. Verifica no Desk: lote recente, repetição/replay sem duplicar, "
           "e (se a reserva não existir) estado de espera para retry.")
     return 0
