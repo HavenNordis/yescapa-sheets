@@ -603,3 +603,39 @@ def test_resend_build_plan_nao_expoe_bytes():
     assert p["erros"] == [] and p["size"] == len(PDF)
     assert p["sha256_12"] == HD.sha256_hex(PDF)[:12]
     assert MARKER.decode() not in str(p)                    # plano não contém os bytes
+
+
+# --- Harness e2e (ponta-a-ponta) --------------------------------------------
+
+def test_e2e_pdf_ficticio_valido_e_estavel():
+    import haven_docs_e2e as E2E
+    a = E2E.fake_pdf("E2E-FICTICIA-0001", "contrato")
+    assert a.startswith(b"%PDF") and b"ficticio" in a       # PDF válido e rotulado
+    assert HD.validate(HD.build_meta("yescapa", "E2E-FICTICIA-0001", "contrato", a), a) == []
+    # Determinístico: mesmos bytes => mesmo event_id (repetição não duplica).
+    plano1 = E2E.build_plan("E2E-FICTICIA-0001", ["contrato", "seguro", "checklist"], "yescapa")
+    plano2 = E2E.build_plan("E2E-FICTICIA-0001", ["contrato", "seguro", "checklist"], "yescapa")
+    assert [m["event_id"] for m, _ in plano1] == [m["event_id"] for m, _ in plano2]
+    assert len({m["event_id"] for m, _ in plano1}) == 3     # 3 tipos => 3 event_id distintos
+
+
+def test_e2e_dry_run_por_omissao_nao_envia(monkeypatch, capsys):
+    import haven_docs_e2e as E2E
+    chamou = {"tee": 0}
+    import haven_documents_emitter as HDE
+    monkeypatch.setattr(HDE, "tee_document", lambda *a, **k: chamou.__setitem__("tee", chamou["tee"] + 1))
+    rc = E2E.main(["--ref", "E2E-FICTICIA-0001"])           # sem --send
+    assert rc == 0 and chamou["tee"] == 0                   # dry-run não enfileira nada
+    assert "SIMULA" in capsys.readouterr().out.upper()
+
+
+def test_e2e_send_desligado_recusa(monkeypatch):
+    import haven_docs_e2e as E2E
+    for k in ("HAVEN_DOCUMENTS_ENABLED", "HAVEN_DOCUMENTS_URL", "HAVEN_DOCUMENTS_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+    assert E2E.main(["--send"]) == 3                        # --send sem integração ligada => recusa
+
+
+def test_e2e_recusa_ref_insegura():
+    import haven_docs_e2e as E2E
+    assert E2E.main(["--ref", "ref com espaços/##"]) == 2
