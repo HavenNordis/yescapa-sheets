@@ -1,57 +1,95 @@
 """
 haven_docs_e2e.py — Harness de teste PONTA-A-PONTA do envio de PDFs ao Haven Desk.
 
-Para validar a integração contra um endpoint de TESTE (POST /api/public/yescapa/
-documents) com UMA referência FICTÍCIA. Gera PDFs de teste em memória — NÃO toca no
-Drive, NÃO lê dados de cliente — enfileira e drena SÓ os event_id desta referência.
-NUNCA drena a fila histórica (usa `only=`).
+Para validar a integração contra um endpoint de TESTE SEPARADO
+(POST /api/public/yescapa/documents) com UMA referência FICTÍCIA. Gera PDFs de teste
+em memória — NÃO toca no Drive, NÃO lê dados de cliente — enfileira e drena SÓ os
+event_id desta referência (only=). NUNCA drena a fila histórica.
 
-Dry-run por omissão (só mostra o plano). `--send` faz o envio real e exige a
-integração ligada (HAVEN_DOCUMENTS_ENABLED=true + URL de teste + TOKEN), que devem
-ser configurados FORA do chat.
+Segurança do roteiro:
+  - Origem de teste SEPARADA: o envio usa HAVEN_DOCUMENTS_TEST_URL (não a URL de
+    produção). O script RECUSA um domínio de produção (lista por defeito +
+    HAVEN_DOCUMENTS_PROD_HOST) e exige https.
+  - Dry-run por omissão. `--send` exige a integração ligada (HAVEN_DOCUMENTS_ENABLED
+    =true + TOKEN), configurada FORA do chat.
+  - Referência Yescapa tem de ser NUMÉRICA de 4 a 12 dígitos (formato do recetor).
 
-Cenários cobertos (ver README no fim do ficheiro):
-  1. contrato + seguro + checklist na referência certa      -> --send
-  2. repetição sem duplicar                                  -> --repeat 2
-  3. reserva ainda não importada                             -> --ref de uma reserva
-                                                                que o Desk ainda não tem
-  4. falha do Drive sem parar o Desk                         -> por desenho: este harness
-     enfileira SEM Drive; a independência Drive<->Desk está em drive_archiver.
-     deliver_document e no teste test_deliver_document_independente_do_drive.
+Cenários:
+  1. contrato + seguro + checklist na referência certa (existe no Desk de teste)
+       python haven_docs_e2e.py --ref <num-que-existe> --send
+  2. repetição sem duplicar (dedup do ROBÔ, mesma fila)
+       python haven_docs_e2e.py --ref <num> --send --repeat 2
+  2b. REPLAY no DESK (fila NOVA a cada ciclo → o robô volta mesmo a enviar o mesmo
+      event_id; prova a idempotência do Desk, não só a do robô)
+       python haven_docs_e2e.py --ref <num> --send --fila-nova      # correr 2x
+  3. reserva ainda NÃO importada → 202 reservation_not_imported (ref numérica
+     fictícia que NÃO existe na base de teste)
+       python haven_docs_e2e.py --ref 900000000001 --send
+  4. falha do Drive sem parar o Desk → por desenho (drive_archiver.deliver_document
+     arquiva e enfileira em separado); este harness enfileira SEM Drive. Ver testes
+     test_deliver_document_independente_do_drive / test_desk_indisponivel_repete_sem_levantar.
+  5. anexo MANUAL + envio dos mesmos bytes pelo robô (não deve haver 2 cópias atuais;
+     bytes diferentes = versão nova distinguível, mesmo com o mesmo nome):
+       python haven_docs_e2e.py --ref <num> --dump-pdf ./e2e-anexos   # escreve os PDFs
+       # anexa manualmente esses ficheiros no Desk e depois:
+       python haven_docs_e2e.py --ref <num> --send                    # MESMOS bytes → sem 2ª cópia
+       python haven_docs_e2e.py --ref <num> --send --variante v2       # bytes novos → versão nova
 
-Exemplos (PowerShell; as env vars do passo --send são definidas fora do chat):
-  python haven_docs_e2e.py                        # simulação (dry-run) da ref fictícia
-  python haven_docs_e2e.py --send                 # 1 ciclo: enfileira + drena só esta ref
-  python haven_docs_e2e.py --send --repeat 2      # repete: 2º ciclo não duplica
-  python haven_docs_e2e.py --ref E2E-SEM-RESERVA-0001 --send   # reserva por importar
+Nada de dados reais, fila histórica nem token no chat.
 """
 import argparse
+import os
+import re
 import sys
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import haven_documents as HD
 
-DEFAULT_REF = "E2E-FICTICIA-0001"
+DEFAULT_REF = "900000000001"                 # fictícia, numérica (4–12 dígitos)
+# Domínios recusados para --send (produção). Extensível por HAVEN_DOCUMENTS_PROD_HOST.
+DEFAULT_PROD_HOSTS = {"haven-nordis.workspace-de-5837.chatgpt.site"}
 
 
-def fake_pdf(ref: str, tipo: str) -> bytes:
-    """PDF mínimo válido, rotulado, SEM dados de cliente."""
-    return (f"%PDF-1.4\n% haven-docs e2e tipo={tipo} ref={ref} (ficticio)\n%%EOF\n").encode()
+def _prod_hosts() -> set:
+    extra = {h.strip().lower() for h in os.getenv("HAVEN_DOCUMENTS_PROD_HOST", "").split(",") if h.strip()}
+    return {h.lower() for h in DEFAULT_PROD_HOSTS} | extra
 
 
-def build_plan(ref: str, tipos: list, origem: str) -> list:
-    """Lista de (meta, pdf_bytes) para a referência fictícia. Puro, sem rede."""
+def valid_ref(ref: str, origem: str) -> bool:
+    """yescapa: numérica 4–12 dígitos (formato do recetor). tally_legado: código
+    seguro do form original."""
+    if origem == "yescapa":
+        return bool(re.fullmatch(r"\d{4,12}", ref or ""))
+    return bool(ref) and HD._safe_ref(ref) == ref
+
+
+def fake_pdf(ref: str, tipo: str, variante: str = "") -> bytes:
+    """PDF mínimo válido, rotulado, SEM dados de cliente. `variante` muda os bytes
+    (→ novo sha256 → novo event_id → versão nova no Desk)."""
+    extra = f" v={variante}" if variante else ""
+    return (f"%PDF-1.4\n% haven-docs e2e tipo={tipo} ref={ref}{extra} (ficticio)\n%%EOF\n").encode()
+
+
+def filename_for(ref: str, tipo: str) -> str:
+    """Mesmo nome que o robô usa no multipart — para o anexo manual coincidir."""
+    return f"{tipo}-{HD._safe_ref(ref)}.pdf"
+
+
+def build_plan(ref: str, tipos: list, origem: str, variante: str = "") -> list:
+    """Lista de (meta, pdf_bytes). Puro, sem rede."""
     plano = []
     for tipo in tipos:
-        pdf = fake_pdf(ref, tipo)
-        meta = HD.build_meta(origem, ref, tipo, pdf)
-        plano.append((meta, pdf))
+        pdf = fake_pdf(ref, tipo, variante)
+        plano.append((HD.build_meta(origem, ref, tipo, pdf), pdf))
     return plano
 
 
-def _print_plan(ref: str, plano: list, vai_enviar: bool) -> None:
+def _print_plan(ref: str, variante: str, plano: list, vai_enviar: bool) -> None:
     print("\n=== Teste e2e Haven Desk — %s ===" %
-          ("ENVIO (endpoint de teste)" if vai_enviar else "SIMULAÇÃO (dry-run)"))
-    print(f"  referência fictícia: {ref}")
+          ("ENVIO (origem de teste)" if vai_enviar else "SIMULAÇÃO (dry-run)"))
+    print(f"  referência fictícia: {ref}" + (f"   variante: {variante}" if variante else ""))
     for meta, pdf in plano:
         erros = HD.validate(meta, pdf)
         estado = "OK" if not erros else ("INVÁLIDO: " + "; ".join(erros[:3]))
@@ -60,18 +98,40 @@ def _print_plan(ref: str, plano: list, vai_enviar: bool) -> None:
     print("")
 
 
+def _resolve_test_url():
+    """Origem de TESTE separada da produção. Devolve (url, None) ou (None, erro)."""
+    url = os.getenv("HAVEN_DOCUMENTS_TEST_URL", "").strip()
+    if not url:
+        return None, ("define HAVEN_DOCUMENTS_TEST_URL com a ORIGEM de teste "
+                      "(separada da produção) antes de --send")
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
+        return None, "HAVEN_DOCUMENTS_TEST_URL tem de ser https com host válido"
+    if parts.hostname.lower() in _prod_hosts():
+        return None, (f"recusado: {parts.hostname} é um domínio de PRODUÇÃO — "
+                      "usa uma origem de teste separada")
+    return url, None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Teste e2e do envio de PDFs ao Haven Desk (dry-run por omissão).")
-    ap.add_argument("--ref", default=DEFAULT_REF, help="referência FICTÍCIA (nunca um ID real)")
+    ap.add_argument("--ref", default=DEFAULT_REF, help="referência FICTÍCIA (yescapa: numérica 4–12 dígitos)")
     ap.add_argument("--tipos", default="contrato,seguro,checklist")
     ap.add_argument("--origem", default="yescapa", choices=list(HD.ORIGENS))
-    ap.add_argument("--send", action="store_true", help="envia de facto (exige integração ligada)")
-    ap.add_argument("--repeat", type=int, default=1, help="nº de ciclos enfileirar+drenar (p/ testar não-duplicação)")
+    ap.add_argument("--variante", default="", help="muda os bytes (→ versão nova no Desk)")
+    ap.add_argument("--send", action="store_true", help="envia de facto (exige integração ligada + origem de teste)")
+    ap.add_argument("--repeat", type=int, default=1, help="nº de ciclos enfileirar+drenar")
+    ap.add_argument("--fila-nova", dest="fila_nova", action="store_true",
+                    help="usa uma fila de teste NOVA (o robô volta a enviar → testa o replay do Desk)")
+    ap.add_argument("--dump-pdf", dest="dump_pdf", default="",
+                    help="escreve os PDFs fictícios nesta pasta (para anexo MANUAL dos mesmos bytes)")
     args = ap.parse_args(argv)
 
     ref = str(args.ref).strip()
-    if not ref or HD._safe_ref(ref) != ref:
-        print("ERRO: --ref inválida (use só [A-Za-z0-9._-], fictícia).", file=sys.stderr)
+    if not valid_ref(ref, args.origem):
+        print(f"ERRO: --ref inválida para origem {args.origem} "
+              f"({'numérica 4–12 dígitos' if args.origem == 'yescapa' else 'código seguro'}); "
+              "tem de ser fictícia.", file=sys.stderr)
         return 2
     tipos = [t.strip() for t in args.tipos.split(",") if t.strip()]
     for t in tipos:
@@ -79,21 +139,44 @@ def main(argv=None) -> int:
             print(f"ERRO: tipo inválido: {t!r}", file=sys.stderr)
             return 2
 
-    plano = build_plan(ref, tipos, args.origem)
-    _print_plan(ref, plano, vai_enviar=args.send)
+    plano = build_plan(ref, tipos, args.origem, args.variante)
+    _print_plan(ref, args.variante, plano, vai_enviar=args.send)
+
+    if args.dump_pdf:
+        dest = Path(args.dump_pdf)
+        dest.mkdir(parents=True, exist_ok=True)
+        for meta, pdf in plano:
+            fp = dest / filename_for(ref, meta["tipo"])
+            fp.write_bytes(pdf)
+            print(f"  escrito: {fp}  (anexa este ficheiro MANUALMENTE no Desk)")
+        print("")
 
     if not args.send:
-        print("Simulação concluída. Repete com --send (endpoint de teste ligado) para enviar.")
+        print("Dry-run concluído. Com a origem de teste ligada, usa --send.")
         return 0
 
+    # --- Envio real: SÓ contra a origem de TESTE separada -------------------
+    test_url, err = _resolve_test_url()
+    if err:
+        print(f"ERRO: {err}", file=sys.stderr)
+        return 3
+    os.environ["HAVEN_DOCUMENTS_URL"] = test_url      # força a origem de teste neste processo
+
+    if args.fila_nova:
+        vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+        if not vol:
+            print("ERRO: --fila-nova exige RAILWAY_VOLUME_MOUNT_PATH (volume de teste).", file=sys.stderr)
+            return 3
+        os.environ["HAVEN_DOCUMENTS_QUEUE_DIR"] = str(Path(vol) / f"e2e-fila-{uuid.uuid4().hex[:8]}")
+        print(f"  fila NOVA: {os.environ['HAVEN_DOCUMENTS_QUEUE_DIR']} (o robô re-transmite → testa replay do Desk)")
+
     if not HD.is_enabled():
-        print("ERRO: integração DESLIGADA. Define HAVEN_DOCUMENTS_ENABLED=true + URL de "
-              "teste + TOKEN (fora do chat) antes de --send.", file=sys.stderr)
+        print("ERRO: integração DESLIGADA. Define HAVEN_DOCUMENTS_ENABLED=true + "
+              "HAVEN_DOCUMENTS_TEST_URL + TOKEN (fora do chat) antes de --send.", file=sys.stderr)
         return 3
 
-    # Só os event_id desta referência — NUNCA a fila histórica.
     import haven_documents_emitter as HDE
-    alvo = {meta["event_id"] for meta, _ in plano}
+    alvo = {meta["event_id"] for meta, _ in plano}    # SÓ esta referência; nunca a fila histórica
     for ciclo in range(1, max(1, args.repeat) + 1):
         enfileirados = 0
         for meta, pdf in plano:
@@ -101,10 +184,9 @@ def main(argv=None) -> int:
             if r.get("enqueued"):
                 enfileirados += 1
         resultado = HDE.drain(only=alvo)
-        print(f"  ciclo {ciclo}: enfileirados={enfileirados} (0 no 2.º ciclo = sem duplicado); "
-              f"drenagem={resultado}")
-    print("\nFeito. Verifica no Desk: um lote recente, repetição sem duplicar, e "
-          "(se a reserva ainda não existir) estado de espera para retry.")
+        print(f"  ciclo {ciclo}: enfileirados={enfileirados}; drenagem={resultado}")
+    print("\nFeito. Verifica no Desk: lote recente, repetição/replay sem duplicar, "
+          "e (se a reserva não existir) estado de espera para retry.")
     return 0
 
 

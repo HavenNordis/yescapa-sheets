@@ -29,7 +29,8 @@ def _qpath(tmp_path):
 def _clean_env(monkeypatch):
     # Garante estado DESLIGADO por omissão em cada teste.
     for k in ("HAVEN_DOCUMENTS_ENABLED", "HAVEN_DOCUMENTS_URL", "HAVEN_DOCUMENTS_TOKEN",
-              "HAVEN_DOCUMENTS_QUEUE_DIR", "RAILWAY_VOLUME_MOUNT_PATH"):
+              "HAVEN_DOCUMENTS_QUEUE_DIR", "RAILWAY_VOLUME_MOUNT_PATH",
+              "HAVEN_DOCUMENTS_TEST_URL", "HAVEN_DOCUMENTS_PROD_HOST"):
         monkeypatch.delenv(k, raising=False)
 
 
@@ -609,12 +610,12 @@ def test_resend_build_plan_nao_expoe_bytes():
 
 def test_e2e_pdf_ficticio_valido_e_estavel():
     import haven_docs_e2e as E2E
-    a = E2E.fake_pdf("E2E-FICTICIA-0001", "contrato")
+    a = E2E.fake_pdf("900000000001", "contrato")
     assert a.startswith(b"%PDF") and b"ficticio" in a       # PDF válido e rotulado
-    assert HD.validate(HD.build_meta("yescapa", "E2E-FICTICIA-0001", "contrato", a), a) == []
+    assert HD.validate(HD.build_meta("yescapa", "900000000001", "contrato", a), a) == []
     # Determinístico: mesmos bytes => mesmo event_id (repetição não duplica).
-    plano1 = E2E.build_plan("E2E-FICTICIA-0001", ["contrato", "seguro", "checklist"], "yescapa")
-    plano2 = E2E.build_plan("E2E-FICTICIA-0001", ["contrato", "seguro", "checklist"], "yescapa")
+    plano1 = E2E.build_plan("900000000001", ["contrato", "seguro", "checklist"], "yescapa")
+    plano2 = E2E.build_plan("900000000001", ["contrato", "seguro", "checklist"], "yescapa")
     assert [m["event_id"] for m, _ in plano1] == [m["event_id"] for m, _ in plano2]
     assert len({m["event_id"] for m, _ in plano1}) == 3     # 3 tipos => 3 event_id distintos
 
@@ -624,18 +625,49 @@ def test_e2e_dry_run_por_omissao_nao_envia(monkeypatch, capsys):
     chamou = {"tee": 0}
     import haven_documents_emitter as HDE
     monkeypatch.setattr(HDE, "tee_document", lambda *a, **k: chamou.__setitem__("tee", chamou["tee"] + 1))
-    rc = E2E.main(["--ref", "E2E-FICTICIA-0001"])           # sem --send
+    rc = E2E.main(["--ref", "900000000001"])                # sem --send
     assert rc == 0 and chamou["tee"] == 0                   # dry-run não enfileira nada
     assert "SIMULA" in capsys.readouterr().out.upper()
 
 
+def test_e2e_ref_yescapa_tem_de_ser_numerica():
+    import haven_docs_e2e as E2E
+    assert E2E.main(["--ref", "E2E-SEM-RESERVA-0001"]) == 2  # não numérica (recetor recusa)
+    assert E2E.main(["--ref", "12"]) == 2                    # curta demais (<4)
+    assert E2E.main(["--ref", "1234"]) == 0                  # numérica 4 dígitos (dry-run ok)
+    assert E2E.main(["--ref", "ref com espaços/##"]) == 2
+
+
 def test_e2e_send_desligado_recusa(monkeypatch):
     import haven_docs_e2e as E2E
-    for k in ("HAVEN_DOCUMENTS_ENABLED", "HAVEN_DOCUMENTS_URL", "HAVEN_DOCUMENTS_TOKEN"):
-        monkeypatch.delenv(k, raising=False)
-    assert E2E.main(["--send"]) == 3                        # --send sem integração ligada => recusa
+    # Sem origem de teste → recusa (antes mesmo do gate de ativação).
+    assert E2E.main(["--send", "--ref", "900000000001"]) == 3
 
 
-def test_e2e_recusa_ref_insegura():
+def test_e2e_recusa_dominio_producao(monkeypatch):
     import haven_docs_e2e as E2E
-    assert E2E.main(["--ref", "ref com espaços/##"]) == 2
+    monkeypatch.setenv("HAVEN_DOCUMENTS_ENABLED", "true")
+    monkeypatch.setenv("HAVEN_DOCUMENTS_TOKEN", "tok_" + "x" * 40)
+    monkeypatch.setenv("HAVEN_DOCUMENTS_TEST_URL",
+                       "https://haven-nordis.workspace-de-5837.chatgpt.site")
+    assert E2E.main(["--send", "--ref", "900000000001"]) == 3   # domínio de produção recusado
+
+
+def test_e2e_variante_muda_event_id():
+    import haven_docs_e2e as E2E
+    a = E2E.build_plan("900000000001", ["contrato"], "yescapa", variante="")
+    b = E2E.build_plan("900000000001", ["contrato"], "yescapa", variante="v2")
+    assert a[0][0]["event_id"] != b[0][0]["event_id"]       # bytes novos => versão distinguível
+    c = E2E.build_plan("900000000001", ["contrato"], "yescapa", variante="v2")
+    assert b[0][0]["event_id"] == c[0][0]["event_id"]       # mesma variante => mesmo id
+
+
+def test_e2e_dump_pdf_escreve_sem_dados_cliente(tmp_path):
+    import haven_docs_e2e as E2E
+    rc = E2E.main(["--ref", "900000000001", "--dump-pdf", str(tmp_path)])
+    assert rc == 0
+    ficheiros = sorted(p.name for p in tmp_path.glob("*.pdf"))
+    assert ficheiros == ["checklist-900000000001.pdf", "contrato-900000000001.pdf",
+                         "seguro-900000000001.pdf"]
+    for p in tmp_path.glob("*.pdf"):
+        assert p.read_bytes().startswith(b"%PDF")
