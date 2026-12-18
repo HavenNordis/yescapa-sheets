@@ -62,6 +62,52 @@ def _reconcile_overlap(yp, api_totals: dict, captured: dict) -> dict:
     return out
 
 
+_GRUPOS_ATIVOS = ("confirmed", "waiting", "todo")
+
+
+def _reconcile_detail_group(yp, yescapa_only, api_totals: dict, captured: dict):
+    """A lista da Yescapa e a ficha da reserva podem discordar do grupo (visto a
+    17/12/2026: reserva ACCEPTED contada numa lista e com meta_state `waiting` na
+    ficha). A linha enviada usa a ficha, que é a leitura mais recente; a contagem
+    passa para esse grupo. Só entre grupos não arquivados, só quando ambos os
+    grupos batiam (lista vista por inteiro) e só para reservas capturadas.
+    Os arquivados nunca são tocados (o total independente continua a valer).
+    Devolve (api_totals, captured) novos; em qualquer dúvida devolve os originais."""
+    api_out, cap_out = dict(api_totals), dict(captured)
+    try:
+        inter = getattr(yp, "_intercepted", {}) or {}
+        por_id = {str(k): v for k, v in inter.items()}
+        movidas = {}
+        for row in yescapa_only or []:
+            b = por_id.get(str(row.get("ID")))
+            if b is None:
+                continue
+            g_lista = HS._row_group(str(b.get("state")), str(b.get("meta_state")))
+            g_ficha = HS._row_group(str(row.get("Estado") or ""), str(row.get("Estado Meta") or ""))
+            if g_lista == g_ficha:
+                continue
+            if g_lista not in _GRUPOS_ATIVOS or g_ficha not in _GRUPOS_ATIVOS:
+                return dict(api_totals), dict(captured)
+            movidas[(g_lista, g_ficha)] = movidas.get((g_lista, g_ficha), 0) + 1
+        if not movidas:
+            return api_out, cap_out
+        for g in {g for par in movidas for g in par}:
+            if not isinstance(api_out.get(g), int) or api_out[g] != cap_out.get(g):
+                return dict(api_totals), dict(captured)
+        for (de, para), n in movidas.items():
+            for d in (api_out, cap_out):
+                d[de] -= n
+                d[para] += n
+            print(f"[haven] {n} reserva(s) contada(s) na lista {de} e com estado {para} "
+                  f"na ficha: seguem no grupo {para}", flush=True)
+        if any(v < 0 for v in cap_out.values()) or any(
+                isinstance(v, int) and v < 0 for v in api_out.values()):
+            return dict(api_totals), dict(captured)
+    except Exception:
+        return dict(api_totals), dict(captured)
+    return api_out, cap_out
+
+
 def build_capture_envelope(yp, yescapa_only, snapshot_at, event_id=None):
     """Devolve (envelope, erros). envelope=None se incompleto/ inválido.
     - api_totals CRUS (getattr _api_counts) — chave em falta = não recebido.
@@ -72,6 +118,7 @@ def build_capture_envelope(yp, yescapa_only, snapshot_at, event_id=None):
         api_totals = dict(getattr(yp, "_api_counts", {}) or {})   # CRU (pode faltar chaves)
         captured = {k: _captured(yp, k) for k in HS.BY_STATE_KEYS}
         api_totals = _reconcile_overlap(yp, api_totals, captured)
+        api_totals, captured = _reconcile_detail_group(yp, yescapa_only, api_totals, captured)
         archived = getattr(yp, "archived_api_total", None)
         detail_ok = (getattr(yp, "detail_failures", 0) == 0)
         paginacao_ok = all(api_totals.get(k) == captured[k]
