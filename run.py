@@ -45,6 +45,17 @@ def run_sync(trigger: str):
         raise
 
 
+def _sync_failed(error):
+    """A recolha Yescapa falhou (ex.: login ficou na página de entrada). A Via Verde
+    não depende dela e corre na mesma; o cron termina com erro para ficar visível."""
+    if isinstance(error, KeyboardInterrupt):
+        raise error
+    log(f"✗ etapa yescapa: {type(error).__name__}: {error}")
+    log("A Via Verde corre na mesma; o resto do pipeline fica para a próxima corrida.")
+    run_vv()
+    sys.exit(1)
+
+
 def run_pre_check_in():
     """Envia emails de pré-check-in pendentes.
 
@@ -191,14 +202,20 @@ def main():
         else:
             log("Sem emails novos do Yescapa — sync na mesma (cron).")
         # Sync sempre — mantém a folha em dia com o Yescapa em cada run.
-        run_sync("email" if new_email else "scheduled")
+        try:
+            run_sync("email" if new_email else "scheduled")
+        except BaseException as e:
+            _sync_failed(e)
         if new_email:
             mark_booking_emails_read()
         run_post_sync_pipeline()
 
     elif mode == "--scheduled":
         log("Modo: agendamento")
-        run_sync("scheduled")
+        try:
+            run_sync("scheduled")
+        except BaseException as e:
+            _sync_failed(e)
         run_post_sync_pipeline()
 
     elif mode == "--pre-check-in":

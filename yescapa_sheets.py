@@ -51,6 +51,10 @@ HEADLESS     = os.getenv("HEADLESS", "false").lower() == "true"
 # YESCAPA — tudo dentro do Playwright
 # ---------------------------------------------------------------------------
 
+class YescapaLoginError(RuntimeError):
+    """O login na Yescapa não ficou feito; a recolha desta corrida não serve."""
+
+
 class YescapaPlaywright:
 
     # Combinações (meta_state, state) a recolher.
@@ -93,6 +97,10 @@ class YescapaPlaywright:
 
             # 1. Login
             self._login(page)
+            if "/conexao" in str(getattr(page, "url", "") or ""):
+                # Ficou na página de entrada: regista o motivo provável (sem dados
+                # pessoais). Não pára já: o login já concluiu depois dos 20 s.
+                print(f"  ⓘ login Yescapa ainda na página de entrada: {self._login_diagnostico(page)}")
 
             # 2. Percorrer todas as combinações com paginação
             for meta_state, state in self.FETCH_STATES:
@@ -105,7 +113,7 @@ class YescapaPlaywright:
 
             if not summaries:
                 browser.close()
-                raise SystemExit("Nenhuma reserva encontrada. Verifica se o login funcionou.")
+                raise YescapaLoginError("Nenhuma reserva encontrada. Verifica se o login funcionou.")
 
             # 3. Buscar detalhes de cada reserva
             print(f"A recolher detalhes de {len(summaries)} reservas...")
@@ -343,6 +351,28 @@ class YescapaPlaywright:
             print(f"  Aviso: URL após login: {page.url}")
 
         page.wait_for_timeout(2000)
+
+    @staticmethod
+    def _login_diagnostico(page) -> str:
+        """Motivo provável de ficar na página de login, sem dados pessoais:
+        captcha, mensagem de erro visível (sem emails), formulário ainda presente."""
+        try:
+            info = page.evaluate("""() => {
+                const txt = sel => Array.from(document.querySelectorAll(sel))
+                    .map(e => (e.innerText || '').trim()).filter(Boolean).join(' | ');
+                return {
+                    titulo: document.title,
+                    captcha: !!document.querySelector(
+                        "iframe[src*='captcha'], iframe[src*='challenges.cloudflare'], .g-recaptcha, .h-captcha, [data-sitekey]"),
+                    form_presente: !!document.querySelector("input[type='password']"),
+                    erro: txt("[role='alert'], .error, .errors, .errorlist, .invalid-feedback, .alert, .form-error"),
+                };
+            }""")
+        except Exception as e:
+            return f"diagnóstico indisponível ({type(e).__name__})"
+        erro = re.sub(r"[\w.+-]+@[\w.-]+", "[email]", str(info.get("erro") or ""))[:160]
+        return (f"captcha={info.get('captcha')} formulário={info.get('form_presente')} "
+                f"título={str(info.get('titulo'))[:60]!r} erro={erro or '-'}")
 
     def _fetch_detail(self, page, booking_id: int) -> dict:
         """Busca detalhes completos de uma reserva."""

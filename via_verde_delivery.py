@@ -1,96 +1,303 @@
-"""Dedicated durable Via Verde delivery. No mail, source writes or shared Yescapa token."""
+"""Entrega direta das passagens Via Verde ao Haven Desk (fila durável dedicada).
+
+Desligada por defeito (VV_HAVEN_ENABLED != "true"). Nunca usa o token Yescapa,
+nunca escreve na folha e nunca mexe em cauções: só envia passagens ao endpoint
+/api/integracoes/via-verde, onde a equipa decide o que entra em cada reserva.
+
+Configuração (Railway):
+  VV_HAVEN_ENABLED   "true" para enviar; qualquer outro valor = desligado.
+  VV_HAVEN_URL       https://<Desk>/api/integracoes/via-verde
+  VV_HAVEN_TOKEN     igual a VIA_VERDE_INGEST_SECRET no Desk (43–128, base64url).
+  VV_HAVEN_FROM      AAAA-MM-DD obrigatório: nada anterior a esta data é enviado
+                     (impede reimportar histórico).
+  VV_HAVEN_PLATES    matrículas a enviar, separadas por vírgulas (piloto). Vazio =
+                     todas as viaturas consultadas.
+  HAVEN_QUEUE_DIR + RAILWAY_VOLUME_MOUNT_PATH: a fila tem de ficar dentro do volume.
+
+Identidade: não há ID estável na origem (a tabela de movimentos não o mostra), por
+isso a identidade é matrícula + data + hora + local. Duas passagens no mesmo minuto,
+no mesmo local e na mesma viatura são ambíguas: não seguem para o Desk (que as
+fundiria numa só) e vão para revisão. Um valor diferente para uma passagem já
+enviada também vai para revisão e não é reenviado (o Desk recusaria o lote inteiro).
+Com qualquer item em revisão, o lote segue sem declarar cobertura completa.
+"""
 import hashlib
 import json
 import os
 import re
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+
 from haven_queue import HavenQueue
+
+QUEUE_FILE = "via_verde_fila.json"
+LEDGER_FILE = "via_verde_enviadas.json"
+REVIEW_FILE = "via_verde_revisao.json"
+_PLATE_RE = re.compile(r"^[A-Z0-9]{2}-[A-Z0-9]{2}-[A-Z0-9]{2}$")
+_HOUR_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def log(msg):
+    print(f"[vv-desk] {msg}", flush=True)
+
 
 def enabled():
     return os.getenv("VV_HAVEN_ENABLED") == "true"
 
-def queue_path():
-    directory = Path(os.environ.get("HAVEN_QUEUE_DIR", ""))
-    volume = Path(os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", ""))
-    if not os.environ.get("HAVEN_QUEUE_DIR") or not os.environ.get("RAILWAY_VOLUME_MOUNT_PATH"):
-        raise ValueError("Via Verde delivery requires persistent volume")
-    resolved, root = directory.resolve(), volume.resolve()
+
+def _dir():
+    directory = os.environ.get("HAVEN_QUEUE_DIR", "")
+    volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "")
+    if not directory or not volume:
+        raise ValueError("Via Verde: fila exige volume persistente")
+    resolved, root = Path(directory).resolve(), Path(volume).resolve()
     if resolved != root and root not in resolved.parents:
-        raise ValueError("Via Verde queue outside persistent volume")
-    return str(resolved / "via_verde_fila.json")
+        raise ValueError("Via Verde: fila fora do volume persistente")
+    return resolved
+
+
+def queue_path():
+    return str(_dir() / QUEUE_FILE)
+
+
+def format_plate(plate):
+    p = re.sub(r"[^A-Z0-9]", "", str(plate).upper())
+    if len(p) != 6:
+        raise ValueError("Matrícula inválida")
+    return f"{p[:2]}-{p[2:4]}-{p[4:]}"
+
+
+def pilot_plates():
+    raw = os.getenv("VV_HAVEN_PLATES", "").strip()
+    return {format_plate(p) for p in raw.split(",") if p.strip()} or None
+
+
+def start_date():
+    raw = os.getenv("VV_HAVEN_FROM", "").strip()
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def to_cents(amount):
+    try:
+        cents = Decimal(str(amount)) * 100
+    except InvalidOperation:
+        return None
+    if not cents.is_finite() or cents != cents.to_integral_value():
+        return None
+    return int(cents)
+
+
+def identity(plate, day, hour, location):
+    key = json.dumps({"matricula": plate, "data": day, "hora": hour, "local": location},
+                     ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "vv:" + hashlib.sha256(key.encode()).hexdigest()
+
 
 def passage_row(plate, passage):
-    plate = re.sub(r"[^A-Z0-9]", "", plate.upper())
-    if len(plate) != 6:
-        raise ValueError("Invalid plate")
-    plate = "-".join([plate[:2], plate[2:4], plate[4:]])
-    day = passage["date"].isoformat()
-    hour = passage.get("hora", "")
-    location = str(passage["location"]).strip()
-    cents = Decimal(str(passage["amount"])) * 100
-    if (not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", hour)
-            or not location or len(location) > 200
+    """Linha no formato do Desk, ou ValueError se não for válida (nada é adivinhado)."""
+    plate = format_plate(plate)
+    hour = str(passage.get("hora", "")).strip()
+    location = str(passage.get("location", "")).strip()
+    cents = to_cents(passage.get("amount"))
+    if (not _HOUR_RE.match(hour) or not location or len(location) > 200
             or any(ord(c) < 32 or ord(c) == 127 for c in location)
-            or not cents.is_finite() or cents != cents.to_integral_value()
-            or not 1 <= cents <= 100000):
-        raise ValueError("Invalid source passage")
-    row = {"matricula": plate, "data": day, "hora": hour, "local": location, "valor_cents": int(cents)}
-    # An amount correction keeps its source identity. Desk refuses changed data
-    # for an existing identity and requests reconciliation instead of double charging.
-    identity = json.dumps({k:v for k,v in row.items() if k != "valor_cents"}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return {"record_id": "vv:" + hashlib.sha256(identity.encode()).hexdigest(), **row}
+            or cents is None or not 1 <= cents <= 100000):
+        raise ValueError("Passagem inválida")
+    day = passage["date"].isoformat()
+    return {"record_id": identity(plate, day, hour, location), "matricula": plate,
+            "data": day, "hora": hour, "local": location, "valor_cents": cents}
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
+
+# ── Ficheiros auxiliares (no volume) ──────────────────────────────────────────
+
+def _read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def _write_json(path, data):
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _add_review(items):
+    """Regista itens de revisão (sem duplicar o mesmo motivo para a mesma passagem)."""
+    if not items:
+        return
+    path = str(_dir() / REVIEW_FILE)
+    current = _read_json(path, [])
+    seen = {(it["motivo"], it["chave"]) for it in current}
+    for it in items:
+        if (it["motivo"], it["chave"]) not in seen:
+            current.append(dict(it, registado_em=datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            seen.add((it["motivo"], it["chave"]))
+    _write_json(path, current)
+
+
+# ── Construção do lote ────────────────────────────────────────────────────────
+
+def build_batch(captures, date_from, date_to, sent, plates=None, start=None):
+    """captures: {matrícula: {"complete": bool, "passages": [...]}}.
+
+    Devolve (envelope ou None, revisão, resumo). O envelope só declara cobertura
+    quando todas as matrículas do lote foram consultadas por inteiro (filtros,
+    paginação e tabela confirmados) e nada da janela ficou em revisão.
+    """
+    caps = {format_plate(p): c for p, c in captures.items()}
+    wanted = sorted(plates if plates else caps)
+    window_from = max(date_from, start) if start else date_from
+    review, complete, groups = [], bool(wanted) and window_from <= date_to, {}
+    for plate in wanted:
+        cap = caps.get(plate)
+        if not cap or not cap.get("complete"):
+            complete = False
+        for p in (cap or {}).get("passages", []):
+            if not window_from <= p["date"] <= date_to:
+                continue
+            try:
+                row = passage_row(plate, p)
+            except (ValueError, KeyError, AttributeError):
+                complete = False
+                review.append({"motivo": "passagem_invalida", "chave": f"{plate}|{p.get('date')}|{p.get('hora')}|{p.get('location')}",
+                               "matricula": plate, "data": str(p.get("date")), "hora": str(p.get("hora", "")),
+                               "local": str(p.get("location", ""))[:200], "valor": str(p.get("amount"))})
+                continue
+            groups.setdefault(row["record_id"], []).append(row)
+    rows = []
+    for rid, same in groups.items():
+        first = same[0]
+        base = {"chave": rid, "matricula": first["matricula"], "data": first["data"],
+                "hora": first["hora"], "local": first["local"]}
+        if len(same) > 1:
+            complete = False
+            review.append(dict(base, motivo="mesmo_minuto", ocorrencias=len(same),
+                               valores_cents=sorted(r["valor_cents"] for r in same)))
+            continue
+        before = sent.get(rid)
+        if before is not None and before != first["valor_cents"]:
+            complete = False
+            review.append(dict(base, motivo="valor_alterado", antes_cents=before,
+                               depois_cents=first["valor_cents"]))
+            continue
+        rows.append(first)
+    resumo = {"linhas": len(rows), "revisao": len(review), "cobertura": complete,
+              "matriculas": wanted, "de": window_from.isoformat(), "ate": date_to.isoformat()}
+    if not rows and not complete:
+        return None, review, resumo
+    envelope = {"version": 1, "event_id": str(uuid.uuid4()),
+                "captured_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                "rows": sorted(rows, key=lambda r: r["record_id"])}
+    if complete:
+        envelope["coverage"] = {"from": window_from.isoformat(), "to": date_to.isoformat(),
+                                "plates": wanted, "complete": True}
+    return envelope, review, resumo
+
+
+# ── Envio ─────────────────────────────────────────────────────────────────────
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
-def send(envelope):
-    if not enabled():
-        return {"skipped": True, "reason": "Via Verde delivery disabled"}
+
+def _config_ok():
     url, token = os.getenv("VV_HAVEN_URL", ""), os.getenv("VV_HAVEN_TOKEN", "")
-    target = urllib.parse.urlsplit(url)
-    if target.scheme != "https" or not target.hostname or target.username or target.password or target.query or target.fragment or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", token):
-        return {"skipped": True, "reason": "Via Verde configuration incomplete"}
-    request = urllib.request.Request(url, data=json.dumps(envelope, separators=(",", ":")).encode(), headers={"Content-Type":"application/json","Authorization":"Bearer "+token}, method="POST")
+    t = urllib.parse.urlsplit(url)
+    return (t.scheme == "https" and t.hostname and not t.username and not t.password
+            and not t.query and not t.fragment and t.path.rstrip("/").endswith("/api/integracoes/via-verde")
+            and re.fullmatch(r"[A-Za-z0-9_-]{43,128}", token) is not None)
+
+
+def send(envelope):
+    """Um pedido ao Desk. Nunca regista o token nem o corpo."""
+    if not enabled():
+        return {"skipped": True, "reason": "desligado"}
+    if not _config_ok():
+        return {"skipped": True, "reason": "configuração incompleta"}
+    req = urllib.request.Request(
+        os.environ["VV_HAVEN_URL"], method="POST",
+        data=json.dumps(envelope, separators=(",", ":")).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + os.environ["VV_HAVEN_TOKEN"]})
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=25) as response:
-            body = json.loads(response.read(65537))
-            if response.status == 200 and body.get("ok") is True:
-                return {"http":200, "response":{"code":"accepted"}}
-            return {"error_code":"unconfirmed_response"}
-    except urllib.error.HTTPError as error:
-        # A lost acknowledgement retries the original event and never changes its identity.
-        return {"http":503 if error.code == 409 else error.code, "response":{"code":"via_verde_unconfirmed"}}
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=25) as resp:
+            body = json.loads(resp.read(65537) or b"{}")
+            if resp.status == 200 and body.get("ok") is True:
+                r = body.get("result") or {}
+                log(f"recibo do Desk: replay={r.get('replay')} linhas={r.get('rows')} novas={r.get('inserted')}")
+                return {"http": 200, "response": {"code": "accepted"}}
+            return {"error_code": "resposta_nao_confirmada"}
+    except urllib.error.HTTPError as err:
+        if err.code == 409:      # import_unconfirmed: o Desk pede o MESMO evento outra vez
+            return {"http": 503, "response": {"code": "via_verde_unconfirmed"}}
+        if err.code == 400:      # lote recusado pela validação: repetir não muda nada
+            return {"http": 422, "response": {"code": "invalid_snapshot"}}
+        return {"http": err.code, "response": {"code": "via_verde_http"}}
     except Exception:
-        return {"error_code":"via_verde_transport_error"}
+        return {"error_code": "via_verde_transport_error"}
+
+
+def _queue():
+    return HavenQueue(queue_path(), snapshot_field="captured_at")
+
 
 def flush():
+    """Reenvia o que estiver pendente (mesmo event_id). Não faz recolha."""
     if not enabled():
         return {"disabled": True}
-    return HavenQueue(queue_path(), snapshot_field="captured_at").process(send, max_requests=3, time_budget_s=60)
+    return _queue().process(send, max_requests=3, time_budget_s=60)
 
-def deliver(passages_by_plate, date_from, date_to):
+
+def enqueue_capture(captures, date_from, date_to):
+    """Guarda o lote no volume ANTES de qualquer envio. Devolve (resumo, revisão)."""
     if not enabled():
-        return {"disabled": True}
-    rows = {}
-    for plate, passages in passages_by_plate.items():
-        for passage in passages:
-            row = passage_row(plate, passage)
-            if not date_from.isoformat() <= row["data"] <= date_to.isoformat():
-                raise ValueError("Passage outside capture interval")
-            rows[row["record_id"]] = row
-    if not 1 <= len(passages_by_plate) <= 100 or len(rows) > 5000 or date_from > date_to:
-        raise ValueError("Invalid complete capture")
-    plates = sorted("-".join([re.sub(r"[^A-Z0-9]", "", p.upper())[i:i+2] for i in (0,2,4)]) for p in passages_by_plate)
-    envelope = {"version":1,"event_id":str(uuid.uuid4()),"captured_at":datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z"),
-        "coverage":{"from":date_from.isoformat(),"to":date_to.isoformat(),"plates":plates,"complete":True},
-        "rows":sorted(rows.values(), key=lambda row:row["record_id"])}
-    queue = HavenQueue(queue_path(), snapshot_field="captured_at")
-    queue.enqueue(envelope)
-    return queue.process(send, max_requests=3, time_budget_s=60)
+        return {"disabled": True}, []
+    start = start_date()
+    if start is None:
+        log("VV_HAVEN_FROM em falta ou inválido: nada enviado (evita histórico)")
+        return {"skipped": "VV_HAVEN_FROM"}, []
+    ledger_path = str(_dir() / LEDGER_FILE)
+    sent = _read_json(ledger_path, {})
+    envelope, review, resumo = build_batch(captures, date_from, date_to, sent,
+                                           plates=pilot_plates(), start=start)
+    _add_review(review)
+    for it in review:
+        log(f"revisão: {it['motivo']} {it['matricula']} {it['data']} {it['hora']}")
+    if envelope is None:
+        log(f"nada a enviar: {resumo}")
+        return resumo, review
+    _queue().enqueue(envelope)
+    for row in envelope["rows"]:
+        sent.setdefault(row["record_id"], row["valor_cents"])
+    _write_json(ledger_path, sent)
+    resumo["event_id"] = envelope["event_id"]
+    log(f"lote guardado: {resumo}")
+    return resumo, review
+
+
+def deliver(captures, date_from, date_to):
+    resumo, review = enqueue_capture(captures, date_from, date_to)
+    if resumo.get("disabled") or resumo.get("skipped"):
+        return resumo
+    resumo["envio"] = flush()
+    return resumo

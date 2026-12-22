@@ -195,50 +195,92 @@ def get_vv_pass_ws(app_ss):
         return None
 
 
+def _sheet_cents(text):
+    """Valor da folha ("3,5", "1.25", 1.49) em cêntimos; None se ilegível."""
+    try:
+        return int((Decimal(str(text).strip().replace(",", ".")) * 100).to_integral_value(ROUND_HALF_UP))
+    except Exception:
+        return None
+
+
 def upsert_passages(app_ss, passages, plate):
     """Insere passagens em VV_Passagens sem associação a reservas.
-    Chave de upsert: (data, local, matricula).
-    Nunca sobrescreve incluir/notas — preserva decisões do staff.
 
-    Devolve a lista das passagens REALMENTE novas (inseridas neste run), cada uma
-    como dict {date, hora, location, amount, plate} — usada pelo alerta de
-    portagens tardias. (Antes devolvia só a contagem de inseridas.)
+    Chave: (data, hora, local, matrícula). A mesma portagem em horas diferentes são
+    passagens diferentes. Nunca sobrescreve valor, incluir, notas ou o lançamento
+    manual: uma passagem já existente com valor diferente, uma linha antiga sem hora
+    ou várias passagens no mesmo minuto com valores que não batem vão para revisão.
+    Passagens repetidas no mesmo minuto acrescentam só as que faltam (nunca apaga).
+
+    Devolve (novas, revisão): novas = passagens inseridas neste run (para o alerta
+    de portagens tardias); revisão = lista de dicts com o motivo.
     """
     ws = get_vv_pass_ws(app_ss)
     if ws is None:
-        log("  ⚠ Tab VV_Passagens não encontrada")
-        return []
+        raise RuntimeError("Tab VV_Passagens não encontrada")
 
     now_str = datetime.now(LISBON_TZ).strftime("%d/%m/%Y %H:%M")
     all_vals = ws.get_all_values()
     if not all_vals:
-        return []
+        raise RuntimeError("Tab VV_Passagens sem cabeçalho")
 
     headers = all_vals[0]
     def hcol(name):
         return headers.index(name) if name in headers else -1
+    if any(hcol(n) < 0 for n in ("data", "hora", "local", "matricula", "valor")):
+        raise RuntimeError("Colunas de VV_Passagens incompletas")
 
-    # Índice de chaves existentes: (data, local, matricula) → row index (2-based)
-    existing = {}
-    for i, row in enumerate(all_vals[1:], start=2):
-        key = (
-            row[hcol("data")]      if hcol("data")      >= 0 else "",
-            row[hcol("local")]     if hcol("local")     >= 0 else "",
-            row[hcol("matricula")] if hcol("matricula") >= 0 else "",
-        )
-        existing[key] = i
+    plate_n = normalize_plate(plate)
+    existing, no_hour = {}, set()
+    for row in all_vals[1:]:
+        row = row + [""] * max(0, len(headers) - len(row))
+        if normalize_plate(row[hcol("matricula")]) != plate_n:
+            continue
+        d = parse_date(row[hcol("data")])
+        day = d.strftime("%d/%m/%Y") if d else row[hcol("data")].strip()
+        hour, loc = row[hcol("hora")].strip(), row[hcol("local")].strip()
+        if not hour:
+            no_hour.add((day, loc))
+        existing.setdefault((day, hour, loc), []).append(_sheet_cents(row[hcol("valor")]))
 
-    new_passages = []
+    captured = {}
     for px in passages:
-        date_str = px["date"].strftime("%d/%m/%Y")
-        key = (date_str, px["location"], plate)
+        key = (px["date"].strftime("%d/%m/%Y"), str(px.get("hora", "")).strip(), str(px["location"]).strip())
+        captured.setdefault(key, []).append(px)
 
-        if key not in existing:
+    new_passages, review = [], []
+    for key, pxs in captured.items():
+        day, hour, loc = key
+        base = {"matricula": plate, "data": day, "hora": hour, "local": loc}
+        if not hour or (day, loc) in no_hour:
+            review.append(dict(base, motivo="sem_hora", valor=str(pxs[0]["amount"])))
+            continue
+        have = sorted(existing.get(key, []), key=lambda c: (c is None, c or 0))
+        got = sorted(_sheet_cents(px["amount"]) for px in pxs)
+        def _rev(motivo):
+            review.append(dict(base, motivo=motivo,
+                               valor_folha=",".join(str(c) for c in have),
+                               valor_via_verde=",".join(str(c) for c in got)))
+        if not have:
+            if len(got) > 1 and len(set(got)) > 1:
+                _rev("mesmo_minuto")          # valores diferentes no mesmo minuto: ambíguo
+                continue
+            to_add = pxs
+        elif got == have:
+            continue                          # já está na folha, tal e qual
+        elif len(got) > len(have) and set(got) == set(have) and len(set(got)) == 1:
+            to_add = pxs[len(have):]          # repetições do mesmo minuto que faltam
+        else:
+            _rev("valor_alterado" if len(have) == len(got) == 1
+                 else "mais_na_folha" if len(have) > len(got) and set(got) <= set(have)
+                 else "mesmo_minuto")
+            continue
+        for px in to_add:
             new_row = [""] * len(headers)
             for field, val in [
-                ("data",          date_str),
-                ("hora",          px.get("hora", "")),
-                ("local",         px["location"]),
+                ("data",          day),
+                ("hora",          hour),
+                ("local",         loc),
                 ("matricula",     plate),
                 ("valor",         px["amount"]),
                 ("incluir",       "TRUE"),
@@ -251,23 +293,46 @@ def upsert_passages(app_ss, passages, plate):
                     new_row[c] = val
             ws.append_row(new_row, value_input_option="USER_ENTERED")
             new_passages.append({
-                "date": px["date"], "hora": px.get("hora", ""),
-                "location": px["location"], "amount": px["amount"], "plate": plate,
+                "date": px["date"], "hora": hour,
+                "location": loc, "amount": px["amount"], "plate": plate,
             })
-        else:
-            # Actualiza valor, hora e timestamp — nunca toca em incluir/notas
-            row_idx = existing[key]
-            updates = {}
-            if hcol("valor") >= 0:
-                updates[hcol("valor")] = px["amount"]
-            if hcol("hora") >= 0:
-                updates[hcol("hora")] = px.get("hora", "")
-            if hcol("atualizado_em") >= 0:
-                updates[hcol("atualizado_em")] = now_str
-            for col_idx, val in updates.items():
-                ws.update_cell(row_idx, col_idx + 1, val)
+    return new_passages, review
 
-    return new_passages
+
+TAB_VV_REVISAO = "VV_Revisao"
+_REVIEW_HEADERS = ["registado_em", "destino", "motivo", "matricula", "data", "hora", "local",
+                   "valor_folha", "valor_via_verde", "estado"]
+
+
+def write_review(app_ss, items, destino):
+    """Acrescenta itens de revisão à tab VV_Revisao (criada se faltar), sem duplicar
+    pendentes iguais. Nunca altera VV_Passagens nem Cauções."""
+    if not items:
+        return 0
+    try:
+        ws = app_ss.worksheet(TAB_VV_REVISAO)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = app_ss.add_worksheet(title=TAB_VV_REVISAO, rows=200, cols=len(_REVIEW_HEADERS))
+        ws.append_row(_REVIEW_HEADERS)
+    vals = ws.get_all_values()
+    seen = {tuple(r[1:7]) for r in vals[1:] if len(r) >= 7}
+    now_str = datetime.now(LISBON_TZ).strftime("%d/%m/%Y %H:%M")
+    added = 0
+    for it in items:
+        data = it.get("data", "")
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", data):
+            data = datetime.strptime(data, "%Y-%m-%d").strftime("%d/%m/%Y")
+        row = [now_str, destino, it.get("motivo", ""), it.get("matricula", ""), data,
+               it.get("hora", ""), it.get("local", ""),
+               str(it.get("valor_folha", it.get("antes_cents", ""))),
+               str(it.get("valor_via_verde", it.get("depois_cents", it.get("valores_cents", it.get("valor", ""))))),
+               "pendente"]
+        if tuple(row[1:7]) in seen:
+            continue
+        ws.append_row(row, value_input_option="RAW")
+        seen.add(tuple(row[1:7]))
+        added += 1
+    return added
 
 
 def recalc_vv_total(app_ss, bid):
@@ -350,18 +415,21 @@ def write_vv(app_ss, bid, vv_total, vv_obs):
 
 def _set_angular(page, selector, value):
     """Escreve num input Angular sem que o framework ignore a mudança."""
-    page.evaluate(
+    applied = page.evaluate(
         """([sel, val]) => {
             const el = document.querySelector(sel);
-            if (!el) return;
+            if (!el) return false;
             const setter = Object.getOwnPropertyDescriptor(
                 window.HTMLInputElement.prototype, 'value').set;
             setter.call(el, val);
             ['input', 'change', 'keyup'].forEach(ev =>
                 el.dispatchEvent(new Event(ev, {bubbles: true})));
+            return el.value === val;
         }""",
         [selector, value],
     )
+    if applied is not True:
+        raise RuntimeError("Filtro Via Verde ausente ou não aplicado")
 
 
 class _HiddenFieldParser(HTMLParser):
@@ -468,15 +536,26 @@ def _is_logged_in(page):
     return "minha-via-verde" in url or "logout" in page.content().lower()
 
 
+class VVStageError(RuntimeError):
+    """Uma etapa da consulta de uma matrícula falhou; a consulta fica incompleta."""
+    def __init__(self, stage, detail=""):
+        super().__init__(f"{stage}: {detail}" if detail else stage)
+        self.stage = stage
+
+
 def scrape_movements(page, plate, date_from, date_to):
-    """
-    Devolve lista de {date, location, amount} para a matrícula no período.
+    """Consulta os movimentos de uma matrícula no período.
+
+    Devolve (passagens, problemas). Uma etapa que falha (sessão, aba, filtros,
+    paginação, tabela) levanta VVStageError com o nome da etapa: uma consulta
+    incompleta nunca é tratada como "zero passagens". Linhas ilegíveis não param a
+    consulta, mas ficam em `problemas` e impedem declarar cobertura completa.
     Estrutura confirmada: table.theme-default-table (2.ª tabela)
       célula[1] = matrícula, célula[2] = local + datetime, célula[5] = valor
     """
     plate_norm = normalize_plate(plate)
 
-    # Navegar e fazer login se necessário
+    # Sessão (o login é o de produção: Status=2 OK; só "Failure" é recusa)
     page.goto(VV_URL, wait_until="networkidle")
     time.sleep(2)
     if not _is_logged_in(page):
@@ -486,37 +565,38 @@ def scrape_movements(page, plate, date_from, date_to):
         if not _is_logged_in(page):
             raise VVLoginError("Sessão Via Verde não autenticada depois do login")
 
-    # Activar aba "Movimentos"
+    # Aba "Movimentos"
     try:
         page.locator("a:has-text('Movimentos')").first.click()
         page.wait_for_load_state("networkidle")
         time.sleep(2)
-    except Exception:
-        pass
+    except Exception as e:
+        # Como em produção: pode já estar ativa. Se não estiver, os filtros falham a
+        # seguir e a etapa fica registada.
+        log(f"  ⓘ aba Movimentos não clicada ({type(e).__name__})")
 
     # Expandir painel de filtros (em headless pode estar fechado)
     page.evaluate("""
         const expBtns = Array.from(document.querySelectorAll('button.expand-button.js-toggle'));
-        // Abrir o último (pertence à aba Movimentos)
         if (expBtns.length > 0) expBtns[expBtns.length - 1].click();
     """)
     time.sleep(0.5)
 
-    # Filtro: matrícula — input.input com placeholder=" " dentro de div.tags
+    # Filtro: matrícula
     try:
         _set_angular(page, 'input.input[placeholder=" "]', plate)
-        time.sleep(0.3)
-    except Exception:
-        log("  ⚠ Não foi possível preencher o filtro de matrícula")
+    except Exception as e:
+        raise VVStageError("filtro_matricula", type(e).__name__) from None
+    time.sleep(0.3)
 
     # Filtro: datas — 2 datepickers dentro de div.filter-expanded-wrapper
     from_str = date_from.strftime("%d/%m/%Y")
     to_str = date_to.strftime("%d/%m/%Y")
-    page.evaluate(
+    dates_ok = page.evaluate(
         """([from_s, to_s]) => {
             const dps = document.querySelectorAll(
                 'div.filter-expanded-wrapper input.datepicker');
-            if (dps.length < 2) return;
+            if (dps.length < 2) return false;
             function set(inp, val) {
                 const s = Object.getOwnPropertyDescriptor(
                     window.HTMLInputElement.prototype, 'value').set;
@@ -526,9 +606,12 @@ def scrape_movements(page, plate, date_from, date_to):
             }
             set(dps[0], from_s);
             set(dps[1], to_s);
+            return dps[0].value === from_s && dps[1].value === to_s;
         }""",
         [from_str, to_str],
     )
+    if dates_ok is not True:
+        raise VVStageError("filtro_datas", "datas não confirmadas")
     time.sleep(0.3)
 
     # Botão "Filtrar" — JS click no último (evita conflito com duplicado escondido do Extratos)
@@ -540,31 +623,37 @@ def scrape_movements(page, plate, date_from, date_to):
             filtrar[filtrar.length - 1].click();
             return true;
         })()""")
-        if not clicked:
-            log("  ⚠ Botão Filtrar não encontrado na página")
         page.wait_for_load_state("networkidle")
         time.sleep(2)
     except Exception as e:
-        log(f"  ⚠ Erro ao clicar Filtrar: {e}")
+        raise VVStageError("filtrar", type(e).__name__) from None
+    if not clicked:
+        raise VVStageError("filtrar", "botão Filtrar não encontrado")
 
-    # Carregar todos os resultados (cap alto p/ suportar backfill de meses)
+    # Paginação: carregar todos os resultados (cap alto p/ suportar backfill de meses)
     for _ in range(120):
         try:
             btn = page.locator("button.button-border:has-text('Ver mais')")
-            if not btn.is_visible(timeout=1500):
-                break
+            visible = btn.is_visible(timeout=1500)
+        except Exception:
+            visible = False
+        if not visible:
+            break
+        try:
             btn.click()
             page.wait_for_load_state("networkidle")
             time.sleep(1)
-        except Exception:
-            break
+        except Exception as e:
+            raise VVStageError("paginacao", type(e).__name__) from None
+    else:
+        raise VVStageError("paginacao", "limite de páginas atingido")
 
-    # Extrair linhas da tabela de movimentos (2.ª tabela com class theme-default-table)
+    # Tabela de movimentos (2.ª tabela com class theme-default-table)
     rows_data = page.evaluate(
         """() => {
             const tables = document.querySelectorAll('table.theme-default-table');
             const t = tables[tables.length - 1];
-            if (!t) return [];
+            if (!t) return null;
             const out = [];
             t.querySelectorAll('tbody tr').forEach(tr => {
                 const cells = tr.querySelectorAll('td');
@@ -578,36 +667,37 @@ def scrape_movements(page, plate, date_from, date_to):
             return out;
         }"""
     )
+    if rows_data is None:
+        raise VVStageError("tabela", "tabela de movimentos ausente")
 
-    passages = []
+    passages, problems = [], []
     for row in rows_data:
         if normalize_plate(row.get("plate", "")) != plate_norm:
             continue
 
         desc = row.get("description", "")
-        # Data no formato YYYY-MM-DD dentro da descrição
         m = re.search(r"(\d{4}-\d{2}-\d{2})", desc)
         if not m:
+            problems.append("linha sem data")
             continue
         row_date = datetime.strptime(m.group(1), "%Y-%m-%d").date()
         if not (date_from <= row_date <= date_to):
             continue
 
-        # Hora HH:MM
         hm = re.search(r"(\d{2}:\d{2})", desc)
         hora = hm.group(1) if hm else ""
+        if not hora:
+            problems.append("linha sem hora")
 
         # Valor faturado — parse robusto (Decimal, HALF_UP, sem truncar; ver parse_eur).
         # NB: para portagens estrangeiras (Espanha/Galiza) a vista Movimentos mostra o
         # provisório de Classe 1 (≈ metade do faturado de Classe 2, que só está no Extrato).
         amount = parse_eur(row.get("value", "0"))
 
-        # Local (texto antes do timestamp)
         location = re.sub(r"\s+\d{4}-\d{2}-\d{2}.*", "", desc).strip()
-
         passages.append({"date": row_date, "hora": hora, "location": location, "amount": amount})
 
-    return passages
+    return passages, problems
 
 
 # ── Alerta de portagens tardias ─────────────────────────────────────────────────
@@ -812,23 +902,25 @@ def main():
         log("VV_EMAIL ou VV_PASSWORD não definidos — a saltar")
         return "skipped: no credentials"
 
+    # A folha e o Desk são destinos independentes: sem folha, a recolha e o envio
+    # direto continuam; sem Desk, a folha continua.
+    gc = app_ss = None
     try:
         gc = get_gc()
         app_ss = gc.open(APP_SHEET_NAME)
-    except gspread.exceptions.SpreadsheetNotFound:
-        log(f"Sheet '{APP_SHEET_NAME}' não encontrada")
-        return "error: app sheet not found"
+    except Exception as e:
+        log(f"  ✗ folha: '{APP_SHEET_NAME}' indisponível ({type(e).__name__}); segue só o Desk")
 
     # Janela: normalmente 60 dias. Se SCRAPE_DAYS estiver em modo backfill (>90) E
     # ainda não houver marca "backfill_done", faz UM varrimento largo e marca no fim.
     _today = datetime.now(LISBON_TZ).date()
-    doing_backfill = (SCRAPE_DAYS > BACKFILL_THRESHOLD_DAYS) and not _backfill_done(app_ss)
+    doing_backfill = bool(app_ss) and (SCRAPE_DAYS > BACKFILL_THRESHOLD_DAYS) and not _backfill_done(app_ss)
     _days = SCRAPE_DAYS if doing_backfill else min(SCRAPE_DAYS, 60)
     date_from, date_to = _today - timedelta(days=_days), _today
     log(f"Varrimento: {date_from.strftime('%d/%m/%Y')} → {date_to.strftime('%d/%m/%Y')}"
         + (f"  [BACKFILL único {_days}d]" if doing_backfill else ""))
 
-    processed = 0
+    captures = {}        # matrícula → {"complete": bool, "passages": [...]}
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         ctx = browser.new_context(user_agent=(
@@ -838,40 +930,81 @@ def main():
         ))
         page = ctx.new_page()
 
-        page.goto(VV_URL, wait_until="networkidle")
-        time.sleep(2)
-        if not _is_logged_in(page):
-            try:
+        try:
+            page.goto(VV_URL, wait_until="networkidle")
+            time.sleep(2)
+            if not _is_logged_in(page):
                 _login(page)
-            except Exception as e:
-                log(f"✗ Login falhou: {e}")
-                browser.close()
-                return "error: login failed"
+        except Exception as e:
+            log(f"✗ etapa login: {type(e).__name__}: {e}")
+            browser.close()
+            return "error: login failed"
 
-        all_new = []
         for plate in VEHICLES.values():
             log(f"  → {plate} | {date_from.strftime('%d/%m/%Y')}–{date_to.strftime('%d/%m/%Y')}")
             try:
-                passages = scrape_movements(page, plate, date_from, date_to)
+                passages, problems = scrape_movements(page, plate, date_from, date_to)
             except VVLoginError as e:
                 # Uma só tentativa por corrida: repetir por matrícula multiplicava
                 # as entradas falhadas e arrisca o bloqueio temporário da conta.
-                log(f"✗ Login falhou: {e}")
-                browser.close()
-                return "error: login failed"
-            except Exception as e:
-                log(f"  ✗ Erro ao fazer scraping de {plate}: {e}")
+                log(f"✗ etapa login: {e}")
+                break
+            except VVStageError as e:
+                log(f"  ✗ etapa {e.stage} ({plate}): consulta incompleta, não conta como zero passagens")
+                captures[plate] = {"complete": False, "passages": []}
                 continue
-
-            new_px = upsert_passages(app_ss, passages, plate)
-            log(f"    {len(passages)} passagem(ns), {len(new_px)} nova(s)")
-            all_new.extend(new_px)
-            processed += 1
+            except Exception as e:
+                log(f"  ✗ etapa consulta ({plate}): {type(e).__name__}; consulta incompleta")
+                captures[plate] = {"complete": False, "passages": []}
+                continue
+            if problems:
+                log(f"  ⚠ {plate}: {len(problems)} linha(s) ilegível(eis); cobertura não declarada")
+            captures[plate] = {"complete": not problems, "passages": passages}
+            log(f"    {len(passages)} passagem(ns) lidas")
 
         browser.close()
 
-    # Fecha o backfill: marca como feito para os próximos varrimentos voltarem a 60 dias.
-    if doing_backfill and processed > 0:
+    complete = [pl for pl, c in captures.items() if c["complete"]]
+    if len(complete) != len(VEHICLES):
+        log(f"Consulta incompleta: {len(complete)}/{len(VEHICLES)} matrícula(s) completas; "
+            "não confirma ausência de portagens")
+
+    # Destino 1 — Desk: o lote fica guardado no volume ANTES de escrever a folha.
+    desk = "desligado"
+    try:
+        from via_verde_delivery import deliver
+        desk = deliver(captures, date_from, date_to)
+        log(f"Desk: {desk}")
+    except Exception as e:
+        desk = f"erro {type(e).__name__}"
+        log(f"  ✗ etapa desk: {type(e).__name__}: {e}")
+
+    # Destino 2 — folha VV_Passagens (independente do Desk).
+    all_new, sheet_ok = [], 0
+    if app_ss is not None:
+        for plate, cap in captures.items():
+            if not cap["passages"]:
+                if cap["complete"]:
+                    sheet_ok += 1
+                continue
+            try:
+                new_px, review = upsert_passages(app_ss, cap["passages"], plate)
+                log(f"    folha {plate}: {len(new_px)} nova(s), {len(review)} em revisão")
+                all_new.extend(new_px)
+                if review:
+                    write_review(app_ss, review, "folha")
+                sheet_ok += 1
+            except Exception as e:
+                log(f"  ✗ etapa folha ({plate}): {type(e).__name__}: {e}")
+        try:
+            from via_verde_delivery import enabled, _dir, REVIEW_FILE, _read_json
+            if enabled():
+                write_review(app_ss, _read_json(str(_dir() / REVIEW_FILE), []), "desk")
+        except Exception as e:
+            log(f"  ⚠ revisão do Desk não copiada para a folha ({type(e).__name__})")
+
+    # Fecha o backfill só com todas as matrículas completas.
+    if doing_backfill and len(complete) == len(VEHICLES):
         try:
             _mark_backfill_done(app_ss)
             log("  ✓ backfill único concluído — próximos varrimentos voltam a 60 dias")
@@ -882,13 +1015,14 @@ def main():
     # Desligado durante o backfill (janela larga) para não spammar ops@.
     if doing_backfill:
         log("  ⓘ backfill único: alerta de portagens tardias DESLIGADO nesta corrida")
-    else:
+    elif app_ss is not None:
         try:
             alert_late_passages(gc, app_ss, all_new)
         except Exception as e:
             log(f"  ⚠ alerta: erro inesperado ({type(e).__name__}: {e})")
 
-    return f"ok: {processed} matrícula(s) processada(s)"
+    estado = "ok" if len(complete) == len(VEHICLES) else "error: incomplete capture"
+    return f"{estado}: {len(complete)}/{len(VEHICLES)} matrícula(s) completas"
 
 
 if __name__ == "__main__":
