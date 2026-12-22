@@ -218,6 +218,40 @@ def _walk_urls(obj, out: set):
             out.add(s)
 
 
+def is_booking_specific(url: str, booking_id: str) -> bool:
+    """True se o URL aponta para um documento concreto da reserva (ex.:
+    /minhas-reservas/<id>/documentos/..., /minhas-viagens/factura_...pdf) e
+    não para uma página genérica do site (ex.: /insurance, /rental-contract).
+    """
+    low = str(url).lower()
+    return (
+        f"/{booking_id}" in low
+        or "minhas-reservas" in low
+        or "minhas-viagens" in low
+        or low.split("?", 1)[0].rstrip("/").endswith(".pdf")
+    )
+
+
+def choose_documents(urls, labels: dict, booking_id: str) -> dict:
+    """Escolhe um URL por categoria (Contrato/Seguro/Fatura.pdf), preferindo os
+    documentos específicos da reserva sobre páginas genéricas do site.
+
+    Sem esta preferência, o link genérico "Seguro de aluguer" (→ /insurance)
+    colidia com o "Certificado de seguro" real e, por ordenação alfabética
+    (/insurance < /minhas-reservas), ganhava — o download devolvia HTML e a
+    reserva ficava eternamente em aguarda_documentos. `labels` é {url: texto}.
+    """
+    def rank(u):
+        return (0 if is_booking_specific(u, booking_id) else 1, u)
+
+    found = {}
+    for u in sorted(urls, key=rank):
+        fn = classify_document(u, labels.get(u, ""))
+        if fn and fn not in found:
+            found[fn] = u
+    return found
+
+
 # --- Google (service account — partilhado com o yescapa_sheets.py) --------
 
 def get_google_clients():
@@ -474,12 +508,9 @@ def scrape_booking_documents(page, booking_id: str) -> dict:
         for u in sorted(all_urls):
             log(f"      · [{classify_document(u, dom_label.get(u, '')) or '?'}] {u[:150]}")
 
-    # Classificar — primeira URL que cair em cada categoria.
-    found = {}
-    for u in sorted(all_urls):
-        fn = classify_document(u, dom_label.get(u, ""))
-        if fn and fn not in found:
-            found[fn] = u
+    # Classificar — um URL por categoria, preferindo o documento específico da
+    # reserva sobre páginas genéricas do site (ver choose_documents).
+    found = choose_documents(all_urls, dom_label, booking_id)
     if not found:
         log(f"    [scrape #{booking_id}] nenhum documento encontrado na página")
     return found
@@ -617,6 +648,49 @@ def resolve_booking_folder(drive, root_id, ref, nome, row):
     """Get-or-create <raiz>/<ano>/#ref - nome. Devolve o folder_id da reserva."""
     year_folder = find_or_create_folder(drive, str(_booking_year(row)), root_id)
     return find_or_create_booking_folder(drive, ref, nome, year_folder)
+
+
+# --- Hook opcional: envio ao Haven Desk (DESLIGADO por omissão) ------------
+
+_HAVEN_DOC_TIPO = {"Contrato.pdf": "contrato", "Seguro.pdf": "seguro"}
+
+
+def _tee_haven_document(ref, filename: str, pdf_bytes: bytes) -> None:
+    """Reaproveita os MESMOS bytes do PDF já descarregado para (opcionalmente) os
+    enviar ao Haven Desk, sem novo scraping. No-op sem a integração ligada e
+    totalmente isolado: nunca levanta — não pode quebrar o arquivo no Drive.
+    Só contrato e seguro; a FATURA nunca segue para o Desk."""
+    tipo = _HAVEN_DOC_TIPO.get(filename)
+    if not tipo:
+        return
+    try:
+        import haven_documents_emitter as HDE
+        HDE.tee_document("yescapa", str(ref), tipo, pdf_bytes)
+    except Exception:
+        pass
+
+
+def deliver_document(drive, folder_id, filename: str, pdf_bytes: bytes, ref):
+    """Entrega UM PDF aos DOIS destinos, de forma INDEPENDENTE:
+      1) arquiva no Google Drive (comportamento atual, inalterado);
+      2) coloca na fila durável do Haven Desk (no-op se desligado).
+    As duas entregas estão separadas: o envio ao Desk NÃO depende do sucesso do
+    Drive, e uma falha no Desk NÃO bloqueia o Drive (o tee nunca levanta). A fatura
+    nunca segue para o Desk (filtrada em _tee_haven_document).
+    Devolve (url_do_drive_ou_None, drive_ok)."""
+    drive_url, drive_ok = None, False
+    try:
+        fid = upload_pdf(drive, pdf_bytes, filename, folder_id)
+        drive_url, drive_ok = file_url(fid), True
+    except Exception as e:
+        log(f"    ✗ upload ao Drive falhou ({type(e).__name__}: {e})")
+    # Desk — independente do resultado do Drive (reutiliza os mesmos bytes). O Drive
+    # já está feito acima, por isso nada aqui o pode bloquear.
+    try:
+        _tee_haven_document(ref, filename, pdf_bytes)
+    except Exception:
+        pass
+    return drive_url, drive_ok
 
 
 # --- Orquestração ---------------------------------------------------------
@@ -815,11 +889,11 @@ def run() -> dict:
                     else:
                         falhas.append(fn)
                     continue
-                try:
-                    fid = upload_pdf(drive, pdf, fn, folder_id)
-                    doc_links[fn] = file_url(fid)
-                except Exception as e:
-                    log(f"    ✗ upload falhou ({type(e).__name__}: {e})")
+                # Duas entregas independentes: Drive (arquivo) + Desk (fila).
+                url_drive, drive_ok = deliver_document(drive, folder_id, fn, pdf, ref)
+                if drive_ok:
+                    doc_links[fn] = url_drive
+                else:
                     falhas.append(fn)
 
             still_missing = [fn for fn in ("Contrato.pdf", "Seguro.pdf", "Fatura.pdf")

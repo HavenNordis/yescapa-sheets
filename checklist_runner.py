@@ -443,6 +443,19 @@ def upsert_state(ws, state_map: dict, sid: str, booking_id: str, estado: str,
     state_map[sid].update({"estado": estado})
 
 
+# --- Hook opcional: envio da checklist ao Haven Desk (DESLIGADO por omissão) -
+
+def _tee_haven_checklist(ref, pdf_bytes: bytes) -> None:
+    """Reaproveita os MESMOS bytes da checklist já gerada para (opcionalmente) a
+    enviar ao Haven Desk, sem a gerar outra vez. No-op sem a integração ligada e
+    totalmente isolado: nunca levanta — não pode quebrar o Drive/planilha."""
+    try:
+        import haven_documents_emitter as HDE
+        HDE.tee_document("yescapa", str(ref), "checklist", pdf_bytes)
+    except Exception:
+        pass
+
+
 # --- Orquestração ---------------------------------------------------------
 
 def run() -> dict:
@@ -540,6 +553,10 @@ def run() -> dict:
         try:
             data = tally_to_checklist_data(answers, booking, sub.get("respostas"), field_override)
             pdf = generate_checklist_pdf(data)
+            # Desk ANTES do Drive, para separar as duas entregas: a fila do Desk
+            # não depende do upload ao Drive (reutiliza estes mesmos bytes). No-op
+            # se desligado; nunca levanta (não pode quebrar o Drive/planilha).
+            _tee_haven_checklist(ref, pdf)
             nome = full_guest_name(booking)
             folder_id = resolve_booking_folder(
                 drive, DRIVE_DOCS_ROOT_FOLDER_ID, ref, nome, booking,

@@ -151,12 +151,29 @@ def run_vv():
         # NÃO relançar — falha aqui não deve abortar o cron job.
 
 
+def run_haven_documents():
+    """Drena a fila de envio de PDFs (contrato/seguro/checklist) ao Haven Desk.
+
+    DESLIGADO por omissão: no-op sem HAVEN_DOCUMENTS_ENABLED=="true" (+ URL/TOKEN).
+    Isolado — falha em silêncio e nunca interrompe o cron nem o Drive.
+    """
+    try:
+        from haven_documents_emitter import drain
+        result = drain()
+        if not result.get("skipped"):
+            log(f"Haven Desk (documentos) concluído: {result}")
+    except Exception as e:
+        log(f"Erro no envio de documentos ao Haven Desk: {e}")
+        # NÃO relançar — falha aqui não deve abortar o cron job.
+
+
 def run_post_sync_pipeline():
     """Pipeline pós-sync: email → docs → checklist → contactos → WhatsApp → VV.
     Cada peça é independente e falha em silêncio."""
     run_pre_check_in()
     run_drive_archive()
     run_checklist()
+    run_haven_documents()   # drena a fila de PDFs p/ o Desk (no-op se desligado)
     run_contacts_sync()
     run_whatsapp_notification()
     run_vv()
@@ -210,10 +227,15 @@ def main():
         result = check_vv()
         log(f"Via Verde concluído: {result}")
 
+    elif mode == "--haven-docs":
+        log("Modo: drenar fila de documentos p/ Haven Desk apenas (sem sync)")
+        run_haven_documents()
+
     else:
         log(f"Argumento desconhecido: {mode}")
         log("Uso: python run.py --email | --scheduled | --pre-check-in | "
-            "--drive-archive | --checklist | --contacts | --whatsapp")
+            "--drive-archive | --checklist | --contacts | --whatsapp | "
+            "--vv | --haven-docs")
         sys.exit(1)
 
 

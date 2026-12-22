@@ -74,6 +74,7 @@ class YescapaPlaywright:
         # Sinais só para a entrega independente ao Haven (não afetam a folha):
         self.archived_api_total = None          # count de meta_state=archived sem state
         self.detail_failures = 0                # detalhes que falharam nesta captura
+        self._seen_by_key: dict[str, set] = {}  # ids vistos em cada lista (diagnóstico)
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=HEADLESS, slow_mo=50)
@@ -208,6 +209,8 @@ class YescapaPlaywright:
             results = api_data if isinstance(api_data, list) else api_data.get("results", [])
             for b in results:
                 bid = b.get("id")
+                if bid:
+                    self._mark_seen(key, bid)
                 if bid and bid not in self._intercepted:
                     self._intercepted[bid] = b
 
@@ -225,6 +228,16 @@ class YescapaPlaywright:
                 # API ficou sem mais resultados antes de chegarmos ao count → parar.
                 print(f"  [{key}] p{page_num} vazia — interrompo paginação (esperava mais {api_total - captured})")
                 break
+
+    def _mark_seen(self, key, bid) -> None:
+        """Regista em que lista cada reserva foi vista (só para diagnóstico)."""
+        try:
+            seen = getattr(self, "_seen_by_key", None)
+            if seen is None:
+                seen = self._seen_by_key = {}
+            seen.setdefault(key, set()).add(bid)
+        except Exception:
+            pass
 
     def _on_api_request(self, request) -> None:
         """Captura os headers da SPA para reutilizar em fetches directos."""
@@ -260,8 +273,13 @@ class YescapaPlaywright:
                         self._api_next[key] = url
                     print(f"    API [{key}]: count={data['count']}")
             results = data if isinstance(data, list) else data.get("results", [])
+            ms_l = re.search(r"meta_state=([^&]+)", url)
+            st_l = re.search(r"[?&]state=([^&]+)", url)
+            list_key = (ms_l.group(1) + (f"/{st_l.group(1)}" if st_l else "")) if ms_l else None
             for b in results:
                 bid = b.get("id")
+                if bid and list_key:
+                    self._mark_seen(list_key, bid)
                 if bid and bid not in self._intercepted:
                     self._intercepted[bid] = b
         except Exception:
@@ -665,7 +683,11 @@ def _entregar_haven(yp, yescapa_only, snapshot_at):
         try:
             new_env, _erros = HE.build_capture_envelope(yp, yescapa_only, snapshot_at)
         except Exception:
-            new_env = None               # isolado: nunca impede a drenagem
+            new_env, _erros = None, None  # isolado: nunca impede a drenagem
+        if new_env is None:
+            # Sem isto a entrega parava em silêncio (28/11/2026).
+            print("[haven] captura não enviada: " + HE.capture_diagnosis(yp, _erros),
+                  flush=True)
     HE.delivery_cycle(q, HS.send_envelope, new_env)
 
 
