@@ -178,6 +178,18 @@ def run_haven_documents():
         # NÃO relançar — falha aqui não deve abortar o cron job.
 
 
+def run_docs_compare():
+    """Comparação folha × Desk do arquivo de documentos. SÓ LEITURA e desligada
+    por omissão (DOCS_DESK_COMPARE!="true"). Nunca escreve nem envia nada."""
+    try:
+        from docs_desk_compare import run as compare
+        result = compare()
+        if not result.get("skipped"):
+            log(f"Comparação de documentos (folha × Desk): {result}")
+    except Exception as e:
+        log(f"Erro na comparação de documentos: {type(e).__name__}")
+
+
 def run_post_sync_pipeline():
     """Pipeline pós-sync: email → docs → checklist → contactos → WhatsApp → VV.
     Cada peça é independente e falha em silêncio."""
@@ -185,6 +197,7 @@ def run_post_sync_pipeline():
     run_drive_archive()
     run_checklist()
     run_haven_documents()   # drena a fila de PDFs p/ o Desk (no-op se desligado)
+    run_docs_compare()      # só leitura; no-op se desligado
     run_contacts_sync()
     run_whatsapp_notification()
     run_vv()
