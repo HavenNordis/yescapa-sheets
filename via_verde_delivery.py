@@ -268,11 +268,81 @@ def _queue():
     return HavenQueue(queue_path(), snapshot_field="captured_at")
 
 
+HELD = "fora_piloto"
+
+
+def outside_pilot(envelope, plates, start):
+    """Motivo pelo qual um lote guardado está fora do piloto atual, ou None.
+
+    Vale para linhas e para a cobertura: um lote sem passagens cuja cobertura
+    tenha outra matrícula ou comece antes de VV_HAVEN_FROM também fica retido."""
+    rows = envelope.get("rows") or []
+    cov = envelope.get("coverage") or {}
+    days = [r.get("data", "") for r in rows] + ([cov["from"]] if cov.get("from") else [])
+    used = {r.get("matricula") for r in rows} | set(cov.get("plates") or [])
+    if not rows and not cov:
+        return "lote vazio sem cobertura"
+    if any(d < start.isoformat() for d in days):
+        return "data anterior a VV_HAVEN_FROM"
+    if plates != ALL_PLATES and not used <= plates:
+        return "matrícula fora de VV_HAVEN_PLATES"
+    return None
+
+
+def _hold_outside_pilot(queue, plates, start):
+    """Retém (sem enviar nem apagar) os lotes pendentes fora do piloto."""
+    held = 0
+    for it in queue._items:
+        if it.get("status") != "pending" or not it.get("envelope"):
+            continue
+        motivo = outside_pilot(it["envelope"], plates, start)
+        if motivo:
+            it["status"] = HELD
+            it["last_code"] = motivo
+            held += 1
+            log(f"lote retido para revisão ({motivo}): {it['event_id']}")
+    if held:
+        queue._save()
+    return held
+
+
+def queue_summary(queue):
+    """Estado da fila sem conteúdo sensível: estados, matrículas e 1.ª data."""
+    plates, first = set(), None
+    for it in queue._items:
+        env = it.get("envelope") or {}
+        for r in env.get("rows") or []:
+            plates.add(r.get("matricula"))
+            first = min(first or r["data"], r["data"])
+        cov = env.get("coverage") or {}
+        plates |= set(cov.get("plates") or [])
+        if cov.get("from"):
+            first = min(first or cov["from"], cov["from"])
+    return {"estados": queue.counts(), "matriculas": sorted(p for p in plates if p),
+            "primeira_data": first}
+
+
 def flush():
-    """Reenvia o que estiver pendente (mesmo event_id). Não faz recolha."""
+    """Reenvia o que estiver pendente (mesmo event_id), só dentro do piloto.
+
+    Sem VV_HAVEN_FROM ou VV_HAVEN_PLATES válidos não envia nada. Lotes fora do
+    piloto ficam retidos (estado fora_piloto) para revisão; nunca são apagados."""
     if not enabled():
         return {"disabled": True}
-    return _queue().process(send, max_requests=3, time_budget_s=60)
+    start = start_date()
+    try:
+        plates = pilot_plates()
+    except ValueError:
+        plates = None
+    if start is None or plates is None:
+        log("reenvio parado: VV_HAVEN_FROM/VV_HAVEN_PLATES em falta ou inválidos")
+        return {"skipped": "piloto por configurar"}
+    queue = _queue()
+    held = _hold_outside_pilot(queue, plates, start)
+    log(f"fila: {queue_summary(queue)}")
+    resumo = queue.process(send, max_requests=3, time_budget_s=60)
+    resumo["retidos"] = held
+    return resumo
 
 
 def enqueue_capture(captures, date_from, date_to):
@@ -283,7 +353,10 @@ def enqueue_capture(captures, date_from, date_to):
     if start is None:
         log("VV_HAVEN_FROM em falta ou inválido: nada enviado (evita histórico)")
         return {"skipped": "VV_HAVEN_FROM"}, []
-    plates = pilot_plates()
+    try:
+        plates = pilot_plates()
+    except ValueError:
+        plates = None
     if plates is None:
         log("VV_HAVEN_PLATES vazio: nada enviado (indica matrículas ou 'todas')")
         return {"skipped": "VV_HAVEN_PLATES"}, []

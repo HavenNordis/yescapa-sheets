@@ -29,6 +29,12 @@ A fila (`via_verde_fila.json`), o registo do que já foi enviado (`via_verde_env
 - **Valor alterado.** Uma passagem já enviada que volte com outro valor vai para revisão e não é reenviada. O Desk recusaria o lote inteiro.
 - **Guardar antes de enviar.** O lote é guardado no volume antes do envio. Uma falha transitória (rede, 5xx, 409 `import_unconfirmed`) repete o **mesmo event_id**. Um 400/401 fica `fatal` na fila para análise.
 - **Folha.** A chave passa a incluir a hora. Nunca altera `valor`, `incluir`, `notas` nem o lançamento manual. Valor diferente, linha antiga sem hora ou mesmo minuto com valores diferentes vão para a tab **`VV_Revisao`**. Repetições do mesmo minuto já conhecidas não são duplicadas.
+- **Reenvio limitado ao piloto.** Antes de reenviar, a fila confere cada lote com `VV_HAVEN_PLATES` e `VV_HAVEN_FROM`, tanto nas linhas como na cobertura. Fica retido (estado `fora_piloto`, guardado para revisão, nunca enviado nem apagado) um lote com:
+  - data anterior a `VV_HAVEN_FROM`;
+  - outra matrícula;
+  - cobertura mais larga.
+  Com a lista vazia ou a data em falta não se reenvia nada. O log mostra o estado da fila (estados, matrículas, primeira data).
+- **Recibo com zero passagens.** Confirma a ligação e a cobertura do período, não uma portagem.
 - **Reservas.** O robô não associa passagens a reservas: isso é do Desk e da equipa.
 
 ## Ligar o piloto
@@ -45,7 +51,7 @@ Mudar `VV_HAVEN_ENABLED=false` no Railway (ou apagar a variável). A folha `VV_P
 
 ## Testes
 
-`python -m pytest tests/test_via_verde_integration.py`: 32 testes isolados, sem rede, com o Desk e a folha simulados. Cobrem:
+`python -m pytest tests/test_via_verde_integration.py`: 39 testes isolados, sem rede, com o Desk e a folha simulados. Cobrem:
 
 - duas passagens iguais em horas diferentes;
 - reenvio sem duplicação;

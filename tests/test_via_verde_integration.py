@@ -474,3 +474,96 @@ class YescapaFailure(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── 8. Reenvio da fila limitado ao piloto ─────────────────────────────────────
+
+def _env(rows, coverage=None):
+    e = {"version": 1, "event_id": D.uuid.uuid4().hex[:8] + "-0000-4000-8000-000000000000",
+         "captured_at": "2026-12-22T11:00:00.000Z", "rows": rows}
+    if coverage:
+        e["coverage"] = coverage
+    return e
+
+
+def _row(plate, day, hour="10:00", loc="A5", cents=150):
+    return {"record_id": D.identity(plate, day, hour, loc), "matricula": plate,
+            "data": day, "hora": hour, "local": loc, "valor_cents": cents}
+
+
+class PilotQueue(Env):
+    def setUp(self):
+        super().setUp()
+        os.environ["VV_HAVEN_PLATES"] = "CE-60-LH"
+        os.environ["VV_HAVEN_FROM"] = "2026-12-22"
+
+    def stored(self, *envs):
+        q = D._queue()
+        for e in envs:
+            q.enqueue(e)
+        return [e["event_id"] for e in envs]
+
+    def flush(self):
+        with network(self.desk):
+            return D.flush()
+
+    def status(self, eid):
+        return D._queue().get(eid)["status"]
+
+    def test_old_passage_is_held_not_sent(self):
+        [eid] = self.stored(_env([_row("CE-60-LH", "2026-12-21")]))
+        r = self.flush()
+        self.assertEqual((r["retidos"], self.desk.requests), (1, []))
+        self.assertEqual(self.status(eid), D.HELD)
+
+    def test_other_plate_is_held_not_sent(self):
+        [eid] = self.stored(_env([_row("CH-61-GD", "2026-12-22")]))
+        self.flush()
+        self.assertEqual((self.desk.requests, self.status(eid)), ([], D.HELD))
+
+    def test_empty_plate_list_sends_nothing_and_keeps_queue(self):
+        os.environ["VV_HAVEN_PLATES"] = ""
+        [eid] = self.stored(_env([_row("CE-60-LH", "2026-12-22")]))
+        self.assertEqual(self.flush(), {"skipped": "piloto por configurar"})
+        self.assertEqual((self.desk.requests, self.status(eid)), ([], "pending"))
+
+    def test_empty_batch_with_coverage_outside_pilot_is_held(self):
+        outside = [
+            _env([], {"from": "2026-12-22", "to": "2026-12-22", "plates": ["CH-61-GD"], "complete": True}),
+            _env([], {"from": "2026-12-01", "to": "2026-12-22", "plates": ["CE-60-LH"], "complete": True}),
+            _env([], {"from": "2026-12-22", "to": "2026-12-22", "plates": ["CE-60-LH", "CF-68-JJ"], "complete": True}),
+        ]
+        ids = self.stored(*outside)
+        self.flush()
+        self.assertEqual(self.desk.requests, [])
+        self.assertEqual({self.status(i) for i in ids}, {D.HELD})
+
+    def test_valid_batch_resends_with_same_id_and_held_stay_saved(self):
+        valid = _env([_row("CE-60-LH", "2026-12-22")],
+                     {"from": "2026-12-22", "to": "2026-12-22", "plates": ["CE-60-LH"], "complete": True})
+        old = _env([_row("CE-60-LH", "2026-12-20")])
+        vid, oid = self.stored(valid, old)
+        self.desk.fail_next = [503]
+        self.flush()                                     # falha transitória
+        self.assertEqual(self.status(vid), "pending")
+        with patch.object(D.HavenQueue, "due", lambda s, now=None: [
+                i for i in s._items if i["status"] == "pending"]):
+            self.flush()                                 # reenvio
+        sent = [json.loads(rq.data)["event_id"] for rq in self.desk.requests]
+        self.assertEqual(sent, [vid, vid])
+        self.assertEqual(self.status(vid), "done")
+        held = D._queue().get(oid)
+        self.assertEqual((held["status"], held["envelope"]["rows"][0]["data"]), (D.HELD, "2026-12-20"))
+
+    def test_zero_passage_receipt_is_coverage_only(self):
+        """Recibo com zero passagens: confirma a ligação, não cria portagens."""
+        [eid] = self.stored(_env([], {"from": "2026-12-22", "to": "2026-12-22",
+                                      "plates": ["CE-60-LH"], "complete": True}))
+        self.flush()
+        self.assertEqual((self.status(eid), self.desk.passagens), ("done", {}))
+
+    def test_queue_summary_shows_plates_and_first_date(self):
+        self.stored(_env([_row("CE-60-LH", "2026-12-23")],
+                         {"from": "2026-12-22", "to": "2026-12-23", "plates": ["CE-60-LH"], "complete": True}))
+        s = D.queue_summary(D._queue())
+        self.assertEqual((s["matriculas"], s["primeira_data"]), (["CE-60-LH"], "2026-12-22"))
