@@ -567,3 +567,21 @@ class PilotQueue(Env):
                          {"from": "2026-12-22", "to": "2026-12-23", "plates": ["CE-60-LH"], "complete": True}))
         s = D.queue_summary(D._queue())
         self.assertEqual((s["matriculas"], s["primeira_data"]), (["CE-60-LH"], "2026-12-22"))
+
+
+class DisabledQueueReport(Env):
+    def test_disabled_reports_queue_without_sending(self):
+        os.environ["VV_HAVEN_ENABLED"] = "false"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), network(self.desk):
+            self.assertEqual(D.flush(), {"disabled": True})
+        self.assertIn("inexistente", buf.getvalue())
+        self.assertFalse(Path(os.environ["HAVEN_QUEUE_DIR"]).exists())
+        os.environ["VV_HAVEN_ENABLED"] = "true"
+        D._queue().enqueue(_env([_row("CE-60-LH", "2026-12-22")]))
+        os.environ["VV_HAVEN_ENABLED"] = "false"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), network(self.desk):
+            D.flush()
+        self.assertIn("'matriculas': ['CE-60-LH']", buf.getvalue())
+        self.assertEqual(self.desk.requests, [])

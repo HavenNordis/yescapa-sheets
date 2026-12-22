@@ -322,12 +322,26 @@ def queue_summary(queue):
             "primeira_data": first}
 
 
+def _log_queue_state():
+    """Com o envio desligado: só lê e regista o estado da fila (nada é enviado)."""
+    try:
+        path = queue_path()
+    except ValueError as e:
+        log(f"fila: {e}")
+        return
+    if not os.path.exists(path):
+        log("fila: inexistente (nenhum lote guardado)")
+        return
+    log(f"fila (envio desligado): {queue_summary(HavenQueue(path, snapshot_field='captured_at'))}")
+
+
 def flush():
     """Reenvia o que estiver pendente (mesmo event_id), só dentro do piloto.
 
     Sem VV_HAVEN_FROM ou VV_HAVEN_PLATES válidos não envia nada. Lotes fora do
     piloto ficam retidos (estado fora_piloto) para revisão; nunca são apagados."""
     if not enabled():
+        _log_queue_state()
         return {"disabled": True}
     start = start_date()
     try:
