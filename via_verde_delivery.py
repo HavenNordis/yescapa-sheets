@@ -36,6 +36,7 @@ from pathlib import Path
 
 from haven_queue import HavenQueue
 
+USER_AGENT = "HavenDesk-ViaVerde/1.0 (+https://havennordis.com)"
 QUEUE_FILE = "via_verde_fila.json"
 LEDGER_FILE = "via_verde_enviadas.json"
 REVIEW_FILE = "via_verde_revisao.json"
@@ -245,6 +246,9 @@ def send(envelope):
         os.environ["VV_HAVEN_URL"], method="POST",
         data=json.dumps(envelope, separators=(",", ":")).encode(),
         headers={"Content-Type": "application/json",
+                 # Sem User-Agent próprio, o alojamento do Desk responde 403 ao
+                 # "Python-urllib" vindo do Railway (como a entrega Yescapa já evita).
+                 "User-Agent": USER_AGENT,
                  "Authorization": "Bearer " + os.environ["VV_HAVEN_TOKEN"]})
     try:
         with urllib.request.build_opener(_NoRedirect()).open(req, timeout=25) as resp:

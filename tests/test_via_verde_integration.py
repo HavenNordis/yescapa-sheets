@@ -42,6 +42,7 @@ class FakeDesk:
     def handle(self, req):
         self.requests.append(req)
         assert req.get_header("Authorization") == "Bearer " + TOKEN
+        assert req.get_header("User-agent", "").startswith("HavenDesk-ViaVerde/")
         if self.fail_next:
             raise urllib.error.HTTPError(req.full_url, self.fail_next.pop(0), "x", {}, None)
         env = json.loads(req.data)
