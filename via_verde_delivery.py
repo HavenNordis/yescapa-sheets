@@ -10,8 +10,8 @@ Configuração (Railway):
   VV_HAVEN_TOKEN     igual a VIA_VERDE_INGEST_SECRET no Desk (43–128, base64url).
   VV_HAVEN_FROM      AAAA-MM-DD obrigatório: nada anterior a esta data é enviado
                      (impede reimportar histórico).
-  VV_HAVEN_PLATES    matrículas a enviar, separadas por vírgulas (piloto). Vazio =
-                     todas as viaturas consultadas.
+  VV_HAVEN_PLATES    matrículas a enviar, separadas por vírgulas (piloto), ou
+                     "todas". Vazio = nada é enviado.
   HAVEN_QUEUE_DIR + RAILWAY_VOLUME_MOUNT_PATH: a fila tem de ficar dentro do volume.
 
 Identidade: não há ID estável na origem (a tabela de movimentos não o mostra), por
@@ -73,8 +73,15 @@ def format_plate(plate):
     return f"{p[:2]}-{p[2:4]}-{p[4:]}"
 
 
+ALL_PLATES = "todas"
+
+
 def pilot_plates():
+    """Matrículas autorizadas. Vazio = nenhuma (nada é enviado); "todas" = todas
+    as consultadas. Nunca abre a todas por omissão."""
     raw = os.getenv("VV_HAVEN_PLATES", "").strip()
+    if raw.lower() == ALL_PLATES:
+        return ALL_PLATES
     return {format_plate(p) for p in raw.split(",") if p.strip()} or None
 
 
@@ -276,10 +283,15 @@ def enqueue_capture(captures, date_from, date_to):
     if start is None:
         log("VV_HAVEN_FROM em falta ou inválido: nada enviado (evita histórico)")
         return {"skipped": "VV_HAVEN_FROM"}, []
+    plates = pilot_plates()
+    if plates is None:
+        log("VV_HAVEN_PLATES vazio: nada enviado (indica matrículas ou 'todas')")
+        return {"skipped": "VV_HAVEN_PLATES"}, []
     ledger_path = str(_dir() / LEDGER_FILE)
     sent = _read_json(ledger_path, {})
     envelope, review, resumo = build_batch(captures, date_from, date_to, sent,
-                                           plates=pilot_plates(), start=start)
+                                           plates=None if plates == ALL_PLATES else plates,
+                                           start=start)
     _add_review(review)
     for it in review:
         log(f"revisão: {it['motivo']} {it['matricula']} {it['data']} {it['hora']}")

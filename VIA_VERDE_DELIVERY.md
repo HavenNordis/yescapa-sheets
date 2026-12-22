@@ -15,7 +15,7 @@ A falha de um destino não impede o outro. O envio direto está **desligado por 
 | `VV_HAVEN_URL` | `https://haven-nordis.workspace-de-5837.chatgpt.site/api/integracoes/via-verde` |
 | `VV_HAVEN_TOKEN` | O mesmo valor de `VIA_VERDE_INGEST_SECRET` no Desk (43–128 caracteres base64url). Nunca o token Yescapa. |
 | `VV_HAVEN_FROM` | Obrigatório, `AAAA-MM-DD`. Nada anterior a esta data é enviado, o que impede reimportar histórico. Sem ele, nada segue. |
-| `VV_HAVEN_PLATES` | Piloto: matrículas separadas por vírgulas (ex.: `CE-60-LH`). Vazio = todas. |
+| `VV_HAVEN_PLATES` | Obrigatório. Matrículas separadas por vírgulas (piloto: `CE-60-LH`) ou `todas` para a rotina normal. Vazio = nada é enviado. |
 
 A fila (`via_verde_fila.json`), o registo do que já foi enviado (`via_verde_enviadas.json`) e a revisão (`via_verde_revisao.json`) ficam em `HAVEN_QUEUE_DIR`, obrigatoriamente dentro de `RAILWAY_VOLUME_MOUNT_PATH` (/data). São ficheiros separados da fila Yescapa.
 
@@ -45,7 +45,7 @@ Mudar `VV_HAVEN_ENABLED=false` no Railway (ou apagar a variável). A folha `VV_P
 
 ## Testes
 
-`python -m pytest tests/test_via_verde_integration.py`: 31 testes isolados, sem rede, com o Desk e a folha simulados. Cobrem:
+`python -m pytest tests/test_via_verde_integration.py`: 32 testes isolados, sem rede, com o Desk e a folha simulados. Cobrem:
 
 - duas passagens iguais em horas diferentes;
 - reenvio sem duplicação;

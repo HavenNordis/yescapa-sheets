@@ -142,7 +142,7 @@ class Env(unittest.TestCase):
         self.env = patch.dict(os.environ, {
             "RAILWAY_VOLUME_MOUNT_PATH": self.tmp.name, "HAVEN_QUEUE_DIR": str(q),
             "VV_HAVEN_ENABLED": "true", "VV_HAVEN_URL": URL, "VV_HAVEN_TOKEN": TOKEN,
-            "VV_HAVEN_FROM": "2026-12-20", "VV_HAVEN_PLATES": ""})
+            "VV_HAVEN_FROM": "2026-12-20", "VV_HAVEN_PLATES": "todas"})
         self.env.start()
         self.desk = FakeDesk()
         self.out = contextlib.redirect_stdout(io.StringIO())
@@ -272,6 +272,12 @@ class CoverageAndPilot(Env):
         os.environ["VV_HAVEN_FROM"] = ""
         r = self.deliver({"CE-60-LH": {"complete": True, "passages": [px(D1, "10:51", "A", 1.1)]}})
         self.assertEqual(r, {"skipped": "VV_HAVEN_FROM"})
+        self.assertEqual(self.desk.requests, [])
+
+    def test_empty_plates_sends_nothing(self):
+        os.environ["VV_HAVEN_PLATES"] = ""
+        r = self.deliver({"CE-60-LH": {"complete": True, "passages": [px(D1, "10:51", "A", 1.1)]}})
+        self.assertEqual(r, {"skipped": "VV_HAVEN_PLATES"})
         self.assertEqual(self.desk.requests, [])
 
     def test_disabled_touches_nothing(self):
